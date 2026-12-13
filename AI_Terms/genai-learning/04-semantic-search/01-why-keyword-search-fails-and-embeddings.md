@@ -1,98 +1,83 @@
-# Why Keyword Search Is Not Enough → What Are Embeddings?
+[← Previous: Provider Abstraction Cheat Sheet](../03-llm-integration/04-provider-abstraction-mental-model.md) | [Next: Similarity & Vector Search →](./02-similarity-cosine-vector-search.md)
 
-## 1. What is it?
+# Why Keyword Search Fails & What Embeddings Are
 
-- **Keyword search** (like SQL `LIKE` or Elasticsearch) matches exact words. Search "car repair" and a document saying "automobile maintenance" is MISSED — different words, same meaning.
-- **Embeddings** fix this: an embedding model converts text into a list of numbers (a **vector**) where *similar meaning = nearby numbers*.
+## TL;DR
 
-## 2. Why does it exist?
+**Keyword search** matches exact spelling, so searching `"car repair"` misses a doc saying `"automobile maintenance"`. **Embeddings** solve this by mapping text into a fixed-length vector of floating-point numbers (e.g., `1536` dimensions) where **similar meaning = vectors pointing in the same direction**.
 
-Humans search by meaning; keywords match by spelling. The gap between "what the user means" and "what the document literally says" is the core problem semantic search solves.
+> **Analogy:** Keyword search checks if two books use the exact same spelling on the cover. Embeddings place every document on a giant meaning map — `"car repair"` and `"auto maintenance"` sit next door to each other, while `"carrot recipe"` sits miles away.
 
-## 3. Simple Mental Model
+---
 
-Imagine every sentence gets a location on a map. "Car repair" and "automobile maintenance" land at almost the same spot. "Car repair" and "carrot recipe" land far apart. Search = "find documents located near my query".
+## Where Keyword Search Fails vs Where It Wins
 
-## 4. How it Works
+Don't fall into the trap of thinking embeddings replace keyword search everywhere!
 
-```
-Text: "How do I fix a flat tire?"
-          |
-          v
-+--------------------+
-| Embedding model    |   (a neural network)
-+---------+----------+
-          v
-[0.21, -0.87, 0.05, 0.33, ... ]   e.g. 384 or 1536 numbers
-          |
-   "the meaning of this text, as coordinates"
-```
-
-Key properties:
-- Same input → same vector (deterministic).
-- Similar meaning → vectors point in similar directions.
-- The vector is fixed-length regardless of text length.
-
-## 5. ASCII: Meaning-space map
-
-```
-            meaning space (simplified 2D view)
-
-   "car repair"  ●---● "automobile maintenance"
-                        (nearby)
-        ● "tire puncture fix"
-                     (far away)
-   ● "carrot cake recipe"
-```
-
-## 6. Important Terms
-
-- **Vector**: an ordered list of numbers, e.g. [0.21, -0.87, ...].
-- **Dimension**: how many numbers in the vector (e.g., 1536-d).
-- **Embedding model**: the network that converts text → vector.
-- **Semantic**: relating to meaning, not spelling.
-
-## 7. What happens internally?
-
-The embedding model is a transformer trained so that texts appearing in similar contexts produce similar vectors. It compresses meaning into direction in high-dimensional space.
-
-## 8. How is it different?
-
-### Embedding vs Token (classic confusion!)
-
-| | Token | Embedding |
+| Query Type | Keyword Search (BM25 / SQL) | Semantic Search (Embeddings) |
 |---|---|---|
-| What | A chunk of text | A vector of numbers |
-| Purpose | Input/output unit of an LLM | Meaning representation |
-| Used for | Generation | Search, similarity |
-| Produced by | Tokenizer | Embedding model |
+| **Synonyms / Paraphrase** (`"cancel plan"` vs `"terminate subscription"`) | Misses completely | **Excels** |
+| **Intent-based questions** (`"laptop overheating on zoom"`) | Weak unless words overlap | **Excels** |
+| **Exact IDs / Error Codes** (`"ERR_CONN_RESET_504"`, `"SKU-9921"`) | **Excels** (exact match) | Often fuzzy / noisy |
+| **Proper Nouns / Rare Acronyms** | **Excels** | Can confuse similar-looking names |
 
-### Keyword vs Semantic
+*(Spoiler: Production RAG combines BOTH into **Hybrid Search** — covered in Module 05!)*
 
-| | Keyword search | Semantic search |
-|---|---|---|
-| Matches | Exact words | Meaning |
-| Misses | Synonyms, paraphrases | Rarely |
-| Needs | Index of words | Embeddings + vector search |
+---
 
-## 9. Common Misunderstandings
+## How an Embedding Model Works
 
-- ❌ "Embeddings store the text." They store meaning-directions; the text stays in your database.
-- ❌ "Longer text = longer vector." No — dimensions are fixed by the model.
-- ❌ "Embeddings are only for search." Also for clustering, recommendations, deduplication, memory.
+An embedding model (e.g., `text-embedding-3-small`, `BAAI/bge-m3`, `gemini-embedding-001`) is a Transformer encoder trained so texts used in similar contexts map to nearby coordinates:
 
-## 10. Connection to Previous
+```mermaid
+flowchart LR
+    T1["'How to reset password?'"] --> E1["Embedding Model"] --> V1["[0.18, -0.44, 0.72, ...]"]
+    T2["'Forgot login credentials'"] --> E1 --> V2["[0.19, -0.41, 0.70, ...]\n(Very close!)"]
+    T3["'Best pasta recipe'"] --> E1 --> V3["[-0.62, 0.33, -0.11, ...]\n(Far away!)"]
+```
 
-Previous folder: you can call an LLM, but it doesn't know your data. Embeddings are how text becomes comparable by meaning — the foundation of giving the LLM your knowledge.
+### Real Python Example: Generating Embeddings
 
-## 11. Connection to Next
+```python
+from openai import OpenAI
 
-You have vectors — now you need a way to measure "how close" two vectors are: **similarity, cosine similarity, and vector search**.
+client = OpenAI()
 
-## 12. One-Minute Explanation
+resp = client.embeddings.create(
+    model="text-embedding-3-small",
+    input=[
+        "How do I fix a flat tire?",
+        "Automobile puncture repair guide",
+    ],
+)
 
-"Keyword search matches literal words, so it misses synonyms — 'car repair' won't find 'automobile maintenance'. An embedding model converts each text into a fixed-length vector where similar meanings point in similar directions. Search becomes a geometry problem: find vectors near the query vector. Importantly, a token is the LLM's input unit, while an embedding is a meaning representation — different things entirely."
+vec_1 = resp.data[0].embedding  # list of 1536 floats
+vec_2 = resp.data[1].embedding  # fixed length regardless of text length
+print("Dimensions:", len(vec_1))
+```
 
-## Hinglish Explanation
+---
 
-Keyword search sirf same words dhoondhta hai — "car repair" likho to "automobile maintenance" nahi milega, matlab same hai par words alag. Embedding model har text ko numbers ki list (vector) mein badal deta hai, jahan similar meaning = paas-paas vectors. Search ab "meaning ke hisaab se paas wala dhundo" ban jata hai.
+## Crucial Rule: Never Mix Embedding Models
+
+If you index documents with `text-embedding-3-small` (`1536-d`) and embed user queries with `bge-small` (`384-d`) or even another `1536-d` model, their coordinate spaces are completely unrelated — search results will be garbage. **Always use the exact same embedding model (and version) for indexing and querying.**
+
+---
+
+## Hinglish Summary
+
+**Keyword search** sirf exact spelling match karta hai — `"car repair"` search karne par `"automobile maintenance"` wala document miss ho jayega. **Embedding model** kisi bhi text ko fixed-size numbers ki list (**vector**, e.g. 1536 numbers) mein convert kar deta hai jahan **same meaning = paas wale coordinates**. Par dhyan rakho: exact error codes, order IDs, ya SKU numbers ke liye keyword search abhi bhi best hai — aur indexing + querying ke liye **hamesha same embedding model** use karna padta hai.
+
+---
+
+## Interview Corner
+
+**Q1: If Document A is 10 words and Document B is 400 words, do their embeddings have different lengths?**
+> No. The output dimension is fixed by the embedding model (e.g., `1536` floats for `text-embedding-3-small`), regardless of input text length (up to the model's max input token limit).
+
+**Q2: What happens if you upgrade your embedding model only at query time without re-indexing old documents?**
+> Retrieval completely breaks because two different models map the same sentence to completely different vector spaces. Upgrading an embedding model requires **re-embedding your entire corpus**.
+
+---
+
+[← Previous: Provider Abstraction Cheat Sheet](../03-llm-integration/04-provider-abstraction-mental-model.md) | [Next: Similarity & Vector Search →](./02-similarity-cosine-vector-search.md)

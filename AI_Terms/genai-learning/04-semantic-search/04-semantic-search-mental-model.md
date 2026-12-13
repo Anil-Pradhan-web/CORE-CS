@@ -1,78 +1,58 @@
-# Semantic Search — Mental Model (Folder Summary)
+[← Previous: FAISS & Pipeline](./03-faiss-and-semantic-search-pipeline.md) | [Next: Why RAG & Architecture →](../05-rag/01-why-rag-and-architecture.md)
 
-## 1. What is it?
+# Module 04 Cheat Sheet: Semantic Search
 
-One page that compresses the whole folder: searching by meaning using embeddings.
+## TL;DR
 
-## 2. Why this summary exists
+**Semantic search** turns text into dense embedding vectors and retrieves the nearest `top_k` neighbors by direction (**Cosine Similarity**) using an index (**FAISS** or a **Vector DB**). It solves the synonym gap that breaks keyword search — and serves as the retrieval half of **RAG**.
 
-Four files → one recallable picture.
+---
 
-## 3. The Mental Model
+## End-to-End Architecture
 
-```
-Text  --embedding model-->  Vector (meaning as direction)
-Query --embedding model-->  Query vector
-Vector search:  "which stored vectors point the same way?"
-Result: top-k texts, ranked by meaning similarity
-```
-
-Meaning becomes geometry. Search becomes nearest-neighbor lookup.
-
-## 4. The Complete Flow
-
-```
-[INDEXING]                        [QUERY]
-docs -> chunks -> vectors         query -> query vector
-              |                            |
-              v                            v
-        vector index  <----search------ top-k matches
-                                           |
-                                           v
-                                 ranked text pieces
+```mermaid
+flowchart LR
+    subgraph Index["Offline"]
+        D["Docs"] --> E1["Embed"] --> DB["Vector Index + Metadata Store"]
+    end
+    subgraph Search["Online"]
+        Q["Query"] --> E2["Same Embed Model"] --> DB
+        DB -->|"Top-k Nearest"| R["Relevant Text Chunks"]
+    end
 ```
 
-## 5. Key Decisions in Any Semantic Search System
+---
 
-| Decision | Options | Effect |
-|---|---|---|
-| Embedding model | small vs strong | quality of "meaning" |
-| Chunk size | 100 vs 1000 tokens | precision vs context |
-| Index type | flat vs ANN | exact vs fast |
-| Top-k / threshold | 3–10 / 0.7 | recall vs noise |
+## Key Tuning Knobs
 
-## 6. Important Terms recap
+| Knob | Typical Default | What Happens If Too Low | What Happens If Too High |
+|---|---|---|---|
+| **`top_k`** | `3`–`8` | Misses the needed answer (**low recall**) | Floods LLM prompt with noise (**distraction + cost**) |
+| **`score_threshold`** | `0.65`–`0.75` (model-dependent) | Lets irrelevant garbage chunks through | Drops valid paraphrased matches |
+| **Index type** | `Flat` (<50K), `HNSW` (prod) | `Flat` becomes slow at millions of rows | Aggressive ANN approximation loses recall |
 
-Embedding, vector, dimension, cosine similarity, top-k, ANN, index, FAISS, vector DB, metadata.
+---
 
-## 7. Internals recap
+## Quick Distinctions (Interview Traps)
 
-Embedding models are transformers trained so similar-context text → similar directions. ANN indexes cluster vectors to skip most comparisons.
+- **Token vs Embedding:** Token = text chunk ID fed into LLM; Embedding = dense meaning vector used for search.
+- **Keyword vs Semantic:** Keyword wins on exact IDs/error codes (`ERR_404`); Semantic wins on paraphrased intent (`"can't sign in"` → `"reset password"`).
+- **Similarity vs Factuality:** High cosine score means *topically close*, NOT *factually true*.
 
-## 8. Comparisons recap
+---
 
-| Keyword | Semantic |
-|---|---|
-| Matches words | Matches meaning |
-| Misses synonyms | Handles paraphrase |
-| SQL/Elasticsearch | FAISS / vector DB |
+## Hinglish Summary
 
-| Token | Embedding |
-|---|---|
-| LLM input unit | Meaning unit for search |
+Semantic search ka poora flow ek line mein: **Documents ko embed karke vector index mein daalo; query ko same embedding model se vector banao; Cosine similarity se nearest `top_k` IDs nikaalo aur original text return karo.** Yaad rakho: tokens LLM ke liye hain, embeddings search ke liye; aur FAISS sirf index engine hai, metadata filtering aur live updates ke liye Vector DB chahiye. Yahi retrieval engine agle module (**RAG**) ka aadha hissa hai.
 
-## 9. Common Misunderstandings recap
+---
 
-Vectors don't store text; similarity ≠ correctness; embeddings ≠ tokens; FAISS ≠ database.
+## Mini Practice Challenge
 
-## 10. Connection to Previous
+Build a 20-line Python script with 5 FAQ sentences (about billing, password reset, shipping, refunds, and API keys), embed them (or create normalized vectors), index them with `faiss.IndexFlatIP`, and test:
+1. A synonym query (`"money back timeline"`) — verify it matches the refund FAQ.
+2. An unrelated query (`"recipe for biryani"`) — add a `min_score` check so it returns `"No relevant FAQ found"` instead of forcing a wrong match.
 
-LLM integration let you call the model; it still doesn't know your data. Embeddings made your data searchable by meaning.
+---
 
-## 11. Connection to Next
-
-Semantic search finds *relevant text*. RAG = relevant text **injected into the prompt** so the LLM answers from it. Same engine, new purpose.
-
-## 12. One-Minute Explanation
-
-"Semantic search converts documents and queries into embedding vectors and returns the top-k nearest by cosine similarity — so it matches meaning, not keywords. Indexing happens once; searching happens per query. FAISS or a vector DB provides fast approximate nearest-neighbor lookup at scale. This machinery is exactly what RAG reuses: retrieve relevant chunks, then let the LLM answer using them."
+[← Previous: FAISS & Pipeline](./03-faiss-and-semantic-search-pipeline.md) | [Next: Why RAG & Architecture →](../05-rag/01-why-rag-and-architecture.md)

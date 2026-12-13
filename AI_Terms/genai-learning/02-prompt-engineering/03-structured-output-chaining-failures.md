@@ -1,96 +1,101 @@
-# Structured Output & Prompt Chaining (+ Common Failures)
+[← Previous: Zero/Few-Shot, Roles & Delimiters](./02-zero-few-shot-roles-delimiters.md) | [Next: Module 02 Cheat Sheet →](./04-prompt-engineering-mental-model.md)
 
-## 1. What is it?
+# Structured Output, Prompt Chaining & Common Failures
 
-- **Structured output**: forcing the LLM to respond in a fixed machine-readable format — usually JSON.
-- **Prompt chaining**: connecting multiple prompts in sequence, where each step's output feeds the next.
-- **Common failures**: the predictable ways prompts break (described below).
+## TL;DR
 
-## 2. Why does it exist?
+**Structured Output** forces an LLM to emit valid, schema-checked JSON (via API schema constraints + Pydantic validation) instead of prose your code can't parse. **Prompt Chaining** splits one overloaded mega-prompt into small, testable sequential steps.
 
-An app cannot use free-form prose. Your code needs to parse the answer: extract fields, route logic, store results. And one prompt doing 5 tasks at once does all 5 badly — chaining splits the work so each step is simple and checkable.
+> **Analogy:** Asking for prose in an app is like letting a user write a paragraph on a bank check; **Structured Output** is a strict form with typed boxes. **Chaining** is an assembly line where Station 1 extracts, Station 2 classifies, and Station 3 drafts.
 
-## 3. Simple Mental Model
+---
 
-Structured output = asking the intern to fill a form, not write an essay. Chaining = an assembly line of small, reliable steps instead of one giant do-everything request.
+## Why "Please Return JSON" Is Not Production-Safe
 
-## 4. How it Works
+Asking `"Return JSON"` in plain text often returns markdown fences (````json ... ````), trailing commas, missing keys, or `"Here is your JSON:"` prefixes — crashing `json.loads()`.
 
-**Structured output:**
+**Production solution = Native Schema Mode (Constrained Decoding) + Pydantic Validation:**
+Modern LLM APIs support **Structured Outputs**, which constrain token sampling so the model *cannot* emit invalid JSON keys or wrong enum values.
 
-```
-Extract the name, email, and order id.
+### Real Python Example: Enforced Structured Output with Pydantic
 
-Return ONLY valid JSON:
-{"name": string, "email": string, "order_id": string}
+```python
+from typing import Literal
+from openai import OpenAI
+from pydantic import BaseModel, Field
 
-Text: """Hi, I'm Ravi (ravi@mail.com), my order was #A-1023..."""
-```
+class TicketTriage(BaseModel):
+    category: Literal["billing", "bug", "feature_request"]
+    urgency: Literal["low", "medium", "high"]
+    order_id: str | None = Field(default=None, description="Null if not mentioned")
+    summary: str
 
-Modern APIs also support a stricter mode: give a JSON schema, provider enforces it.
+client = OpenAI()
 
-**Chaining:**
+completion = client.beta.chat.completions.parse(
+    model="gpt-4o-mini",
+    temperature=0,
+    messages=[
+        {"role": "system", "content": "Extract ticket triage fields. Never invent order_id."},
+        {"role": "user", "content": "Double charged on my card yesterday, please refund!"},
+    ],
+    response_format=TicketTriage,
+)
 
-```
-Step 1 prompt: extract the complaint
-      |  output
-      v
-Step 2 prompt: classify severity
-      |  output
-      v
-Step 3 prompt: draft a reply
-      |
-      v
-Final answer
-```
-
-## 5. ASCII: Chain with validation
-
-```
-Prompt 1 -> LLM -> output -> [valid?] --no--> retry / fix prompt
-                       |yes
-                       v
-                   Prompt 2 -> LLM -> output -> [valid?] -> ... -> done
+triage: TicketTriage = completion.choices[0].message.parsed
+print(triage.model_dump())
+# {'category': 'billing', 'urgency': 'high', 'order_id': None, 'summary': '...'}
 ```
 
-## 6. Important Terms
+---
 
-- **JSON schema**: a formal description of required fields and types.
-- **Parser**: your code that reads the structured output.
-- **Step boundary**: a deliberate split point between two prompts.
+## Prompt Chaining: Splitting Mega-Prompts
 
-## 7. What happens internally?
+When one prompt tries to *read a 5-page email + extract fields + check policy + translate + draft reply*, quality drops across every task. Chaining splits it into deterministic checkpoints:
 
-Nothing magical — the format instruction and examples shift the probability of token sequences toward valid JSON. Strict schema modes constrain generation at the token level so only schema-valid tokens are allowed.
+```mermaid
+flowchart LR
+    I["Raw Customer Email"] --> S1["Step 1: Extract\n(Structured JSON)"]
+    S1 --> V1{"Pydantic\nValid?"}
+    V1 -- "No" --> R["Retry / Repair"]
+    V1 -- "Yes" --> S2["Step 2: Classify Policy\n(Fast Cheap Model)"]
+    S2 --> S3["Step 3: Draft Reply\n(With Policy Rules)"]
+    S3 --> O["Final Output"]
+```
 
-## 8. Common Prompt Failures & Fixes
+### When to Chain vs Single Call
 
-| Failure | Symptom | Fix |
+- **Use 1 call** when tasks are tightly coupled and small (e.g., summarize + extract 3 tags).
+- **Chain calls** when intermediate output needs **code validation**, **database lookup**, **different models** (cheap extractor → stronger writer), or independent unit testing.
+
+---
+
+## Top Prompt Failure Modes & Fixes
+
+| Failure Mode | Symptom | Root Fix |
 |---|---|---|
-| Vague instruction | Random output | Add constraints, examples |
-| Data/instruction mixing | Model follows text inside data | Delimiters |
-| Format drift | JSON breaks sometimes | Schema mode, validate + retry |
-| Hallucinated fields | Invented values | "If not found, use null" |
-| Too much in one prompt | Mediocre at everything | Chain into steps |
-| Context overflow | Forgotten parts of prompt | Trim/summarize (see tokens file) |
+| **Format Drift** | Random markdown wrapping or broken JSON | Use API `response_format` / schema mode + Pydantic |
+| **Hallucinated Fields** | Model invents `"N/A"` or fake IDs | Explicit `str | None` schema + `"Use null if absent"` |
+| **Instruction Overloading** | Model nails rule #1 and forgets rules #6–#10 | Chain into smaller steps or simplify prompt |
+| **Prompt Injection** | User input overrides task rules | Wrap untrusted input in XML delimiters + server-side checks |
+| **Silent Truncation** | Model forgets middle instructions | Monitor token count + keep prompt focused |
 
-## 9. Common Misunderstandings
+---
 
-- ❌ "Asking for JSON guarantees JSON." Without a schema mode or validation, it usually will — but "usually" is not production-grade.
-- ❌ "Chaining is slower so it's worse." Chained small steps are often more accurate AND easier to debug than one giant prompt.
+## Hinglish Summary
 
-## 10. Connection to Previous
+App code mein free-form text parse karna risky hai, isliye **Structured Output** use karo — sirf prompt mein *"JSON do"* likhna kaafi nahi, API ka schema/Pydantic mode (`response_format`) use karo taaki JSON guarantee se valid aaye. **Prompt Chaining** matlab ek giant mega-prompt mein 5 kaam karwane ki jagah pipeline banana (Extract → Validate → Classify → Draft). Har step chhota hoga toh accuracy badhegi, debugging aasaan hogi, aur har step par cheap vs smart model choose kar paoge.
 
-Previous: examples and roles shape behavior. This file shapes *output* (structure) and *architecture* (chains) — the last prompt-layer skill.
+---
 
-## 11. Connection to Next
+## Interview Corner
 
-Prompt chaining runs inside software — which means real API calls, message roles, and costs. Next folder: **LLM Integration**.
+**Q1: How does strict JSON Schema mode work under the hood compared to just asking for JSON in text?**
+> Asking in text only biases token probabilities toward JSON. Strict schema mode uses **constrained decoding** (grammar/FSM masks over token logits) so invalid syntax or non-schema keys literally have zero probability of being sampled.
 
-## 12. One-Minute Explanation
+**Q2: Isn't prompt chaining slower and more expensive than one big prompt?**
+> It adds network round-trips, so don't over-chain trivial steps. However, chaining often *saves* money overall because you can run earlier steps on tiny fast models and catch bad data in code before calling an expensive model.
 
-"Structured output forces the LLM to answer in a machine-readable format like JSON — described in the prompt or enforced by a schema mode — so my application can parse it. Prompt chaining splits a complex task into sequential LLM calls where each output feeds the next, making each step simple and testable. I always validate structured output and retry on parse failure, since format drift is a real production issue."
+---
 
-## Hinglish Explanation
-
-Structured output matlab LLM ko bolna "essay mat likh, sirf JSON bhar" — taaki aapka code usse parse kar sake. Prompt chaining matlab ek bada task ko chhote steps mein todna: pehla prompt output nikalta hai, wahi dusre prompt ka input banta hai. Har step chhota = zyada reliable aur debug karna easy.
+[← Previous: Zero/Few-Shot, Roles & Delimiters](./02-zero-few-shot-roles-delimiters.md) | [Next: Module 02 Cheat Sheet →](./04-prompt-engineering-mental-model.md)

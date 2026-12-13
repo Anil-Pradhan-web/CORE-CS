@@ -1,82 +1,84 @@
-# What is Prompt Engineering? Instructions, Context & Constraints
+[← Previous: Hallucinations & Module 01 Cheat Sheet](../01-llm-fundamentals/05-hallucination-and-mental-model.md) | [Next: Zero/Few-Shot, Roles & Delimiters →](./02-zero-few-shot-roles-delimiters.md)
 
-## 1. What is it?
+# Prompt Anatomy: Instructions, Context & Constraints
 
-**Prompt engineering** = designing the text you send to the LLM so it produces the output you actually want.
+## TL;DR
 
-A good prompt usually has 4 parts:
+**Prompt engineering** is writing a clear **engineering specification** for a stateless model — not chatting casually. Every reliable production prompt specifies four things: **Role** (persona/domain), **Instruction** (exact task), **Context** (input material), and **Constraints** (boundaries, format, and escape hatch).
 
-```
-1. ROLE       - "You are a helpful SQL expert."
-2. INSTRUCTION- "Convert the question into SQL."
-3. CONTEXT    - schema of the tables, past messages
-4. CONSTRAINTS- "Return ONLY the SQL. No explanations."
-```
+> **Analogy:** Treat the LLM like a brilliant new contractor with total amnesia on Day 1. Saying *"Check this bug"* produces guesswork; handing a crisp ticket with repo context, acceptance criteria, and output format produces reliable work.
 
-## 2. Why does it exist?
+---
 
-The LLM has no context about your app, your goals, or your format needs. It only sees your text. A vague prompt = a guess. A structured prompt = a specification. It is the cheapest, fastest way to control an LLM (vs fine-tuning which needs data, money, training).
+## Why Vague Prompts Break Apps
 
-## 3. Simple Mental Model
+An LLM sees only the token sequence you send in that single API call. When instructions are underspecified, the model fills missing decisions using average internet patterns — giving random length, extra chatty intros (`"Sure! Here is..."`), or guessed facts.
 
-The LLM is a smart intern with amnesia: brilliant but zero background. Every prompt must carry everything needed: who you are, what to do, what you know, and what NOT to do.
-
-## 4. How it Works
-
-- **Instructions** say the task: "Summarize this email in 2 lines."
-- **Context** gives material: the email text, user data, retrieved documents.
-- **Constraints** limit behavior: "If unsure, say unknown. Do not invent names."
-- The model treats the entire prompt as one token sequence — clear, ordered prompts let attention find the right parts.
-
-## 5. ASCII
-
-```
-Bad prompt:                         Good prompt:
-"tell me about dogs"                "You are a vet assistant.
-                                     Explain in 3 bullet points,
-                                     max 20 words each, suitable
-                                     for a 10-year-old, the topic: dogs"
-        |                                   |
-        v                                   v
-  random-length answer              exactly the shape you asked for
+```mermaid
+flowchart LR
+    A["Vague Prompt\n'Summarize this ticket'"] --> B["Unpredictable Output\nRandom length, guesses cause"]
+    C["Spec-Driven Prompt\nRole + Task + Context + Constraints"] --> D["Consistent Output\nExact fields, safe fallback"]
 ```
 
-## 6. Important Terms
+---
 
-- **System prompt**: instructions set by the app, hidden from/above the user's message (detailed in LLM-integration folder).
-- **Delimiter**: a marker like `"""` or `###` that separates "instructions" from "data" so the model doesn't confuse them.
-- **Instruction vs data confusion**: if user text is pasted raw, the model may follow instructions hidden inside it — delimiters and constraints prevent this.
+## The 4-Part Prompt Blueprint (Python Example)
 
-## 7. What happens internally?
+Instead of gluing raw strings blindly, separate your prompt sections cleanly:
 
-The whole prompt is tokenized together. Attention weighs your instruction against your context. Clear structure and explicit constraints shift probability mass toward the behavior you want.
+```python
+def build_support_prompt(ticket_text: str) -> str:
+    return f"""
+You are a Tier-2 SaaS customer support triage specialist.  # 1. ROLE
 
-## 8. How is it different?
+Task:
+Extract the customer's core issue and urgency level from the ticket below.  # 2. INSTRUCTION
 
-| | Prompt Engineering | Fine-tuning |
+Constraints:
+- Base your answer ONLY on the ticket text provided.
+- Urgency must be one of: LOW, MEDIUM, HIGH.
+- If the ticket lacks enough detail, set core_issue to "INSUFFICIENT_INFO".
+- Do NOT include greeting text or markdown prose.  # 4. CONSTRAINTS
+
+Ticket:
+\"\"\"
+{ticket_text}
+\"\"\"  # 3. CONTEXT (safely wrapped in delimiters)
+""".strip()
+```
+
+### Prompt Engineering vs Fine-Tuning (Quick Check)
+
+| Factor | Prompt Engineering | Fine-Tuning |
 |---|---|---|
-| Change cost | Free, instant | Data + money + training |
-| Best for | Behavior, format, per-request tasks | Fixed style/domain at scale |
-| Knowledge update | Yes, via context | No (learns patterns, not facts) |
+| **Turnaround time** | Seconds (edit string, re-run) | Hours/days (curate dataset + train) |
+| **Best used for** | Task rules, format, dynamic context | Fixed tone/style, specialized classification at high volume |
+| **Teaches new facts?** | Yes (via context / RAG) | Poorly — weights update style better than changing facts |
 
-## 9. Common Misunderstandings
+---
 
-- ❌ "Longer prompt = better." Clear beats long.
-- ❌ "Politeness matters." Structure and constraints matter.
-- ❌ "One magic prompt works forever." Prompts are engineered per task and iterated.
+## Common Pitfalls & Debugging
 
-## 10. Connection to Previous
+- **Longer ≠ Better:** Overloading a prompt with contradictory rules dilutes attention. Keep rules short, numbered, and non-overlapping.
+- **Negative-only rules ("Don't write paragraphs"):** Models respond better to positive constraints (*"Return exactly 3 bullet points under 15 words each"*) than vague prohibitions.
+- **No escape hatch:** Always define what the model should say when data is missing (`"INSUFFICIENT_INFO"` / `"I don't know"`) so it doesn't invent values.
 
-Previous folder ended with hallucination — "a blind model". Prompts are your first control lever: tell it exactly what to do and what not to invent.
+---
 
-## 11. Connection to Next
+## Hinglish Summary
 
-Two powerful prompt upgrades: showing **examples** (zero-shot vs few-shot) and giving the model a **role** — next file.
+**Prompt engineering** matlab LLM ko casual sawal ki jagah ek proper **specification** dena. Har reliable prompt ke 4 parts hote hain: **Role** (kaun hai tu), **Instruction** (exactly kya karna hai), **Context** (data/document kya hai), aur **Constraints** (kya limit hai, kya format chahiye, aur data missing ho toh kya bolna hai). Hamesha positive rules likho (*"3 bullets do"*) aur ek escape hatch zaroor do taaki model guess na maare.
 
-## 12. One-Minute Explanation
+---
 
-"Prompt engineering is designing the LLM's input like a spec: role, instruction, context, and constraints. Since the model only sees text and has no memory of your app, a structured prompt is the cheapest way to control output format, tone, and limits — much cheaper than fine-tuning. I think of the LLM as a smart intern who needs complete, precise briefings every single time."
+## Interview Corner
 
-## Hinglish Explanation
+**Q1: Why is prompt engineering preferred before fine-tuning in a new GenAI feature?**
+> Prompting is free, takes minutes to iterate, handles dynamic facts via context, and immediately proves whether the task is feasible. Fine-tuning only makes sense once prompts + RAG hit a plateau or you need lower latency/cost on a high-volume fixed pattern.
 
-Prompt engineering matlab LLM ko aisa input dena jo uska output aapke hisaab se shape kare. Har prompt mein 4 cheezein honi chahiye: role (kaun hai tu), instruction (kya karna hai), context (material kya hai), constraints (kya nahi karna). LLM ko smart intern samjho jisko har baar poora brief dena padta hai.
+**Q2: What happens if you omit an "escape hatch" constraint in an extraction prompt?**
+> The model tries to be helpful and invents plausible-looking values for missing fields instead of returning `null` or `"unknown"`.
+
+---
+
+[← Previous: Hallucinations & Module 01 Cheat Sheet](../01-llm-fundamentals/05-hallucination-and-mental-model.md) | [Next: Zero/Few-Shot, Roles & Delimiters →](./02-zero-few-shot-roles-delimiters.md)

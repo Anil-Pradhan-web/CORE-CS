@@ -1,113 +1,124 @@
-# Conditional Edges, State Transitions & Parallel Branches
+[← Previous: State, Nodes & Edges](./02-state-nodes-edges.md) | [Next: Checkpoints & HITL →](./04-checkpoints-hitl-architecture.md)
 
-## 1. What is it?
+# Conditional Edges, Loops & Parallel Fan-Out / Fan-In
 
-- **Conditional edge**: an edge whose destination is decided AT RUNTIME by a function that inspects the state — LangGraph's routing.
-- **State transition**: the move from one state snapshot to the next as nodes run.
-- **Parallel branches (fan-out/fan-in)**: one node's output sent to several nodes at once; their results merged back.
+## TL;DR
 
-## 2. Why does it exist?
+**Conditional Edges** use a router function (`state -> node_name`) to branch or loop dynamically at runtime (including agent `tool_calls -> tools -> agent` cycles). **Parallel Branches (Fan-Out / Fan-In)** add multiple outgoing edges from one node so independent nodes run concurrently in the same super-step and merge cleanly via reducers.
 
-Real workflows branch: urgent tickets go to human approval, simple ones auto-send; independent analyses run simultaneously. Fixed edges can't express this — conditional edges and parallel branches can, while keeping the flow explicit and visualizable.
+> **Analogy:** A **conditional edge** is a railway track switch reading the train's cargo (`state`) to pick Track A or Track B; **fan-out/fan-in** splits cargo onto 3 parallel trains and recombines them at the destination station.
 
-## 3. Simple Mental Model
+---
 
-Conditional edge = a railway junction with a signalman who reads the cargo (state) and switches the track. Parallel branches = the cargo splits into three trains running together, merging back at the next junction.
+## Conditional Routing + Parallel Fan-Out Architecture
 
-## 4. How it Works
-
-```
-CONDITIONAL EDGE:
-  def route(state):
-      if state["severity"] == "urgent":
-          return "human_approval"
-      return "send_reply"
-  # attached to node "classify": its next node
-  # is whatever this function returns
-
-PARALLEL:
-  retrieve --fan-out--> [summarize_docs, check_policy]
-                both run in the same super-step
-           --fan-in--> merge results -> draft
+```mermaid
+flowchart TD
+    S(("START")) --> R["retrieve_node"]
+    R -->|"Fan-Out"| S1["summarize_node"]
+    R -->|"Fan-Out"| S2["policy_check_node"]
+    S1 -->|"Fan-In"| D["draft_node"]
+    S2 -->|"Fan-In"| D
+    D --> C{"route_by_urgency(state)"}
+    C -- "'high'" --> H["escalate_node"]
+    C -- "'low'" --> E(("END"))
+    H --> E
 ```
 
-## 5. ASCII: Branching graph
+---
 
+## Real Python Example: Conditional Routing + Parallel Fan-Out + Agent Loop
+
+```python
+import operator
+from typing import Annotated, Literal, TypedDict
+from langgraph.graph import END, START, StateGraph
+
+class ReviewState(TypedDict):
+    query: str
+    urgency: Literal["high", "low"]
+    findings: Annotated[list[str], operator.add]
+    attempts: int
+
+def retrieve_node(state: ReviewState) -> dict:
+    return {"findings": ["Fetched ticket context"]}
+
+def summarize_node(state: ReviewState) -> dict:
+    return {"findings": ["Summary: billing dispute"]}
+
+def policy_node(state: ReviewState) -> dict:
+    return {"findings": ["Policy: eligible within 30d"]}
+
+def draft_node(state: ReviewState) -> dict:
+    return {"attempts": state["attempts"] + 1}
+
+# Conditional router function (deterministic Python OR inspecting LLM tool_calls)
+def route_after_draft(state: ReviewState) -> Literal["escalate", "retry_draft", "__end__"]:
+    if state["urgency"] == "high":
+        return "escalate"
+    if state["attempts"] < 2 and len(state["findings"]) < 2:
+        return "retry_draft"  # Example of a cycle/loop!
+    return END
+
+def escalate_node(state: ReviewState) -> dict:
+    return {"findings": ["Escalated to senior agent"]}
+
+builder = StateGraph(ReviewState)
+for name, fn in [
+    ("retrieve", retrieve_node),
+    ("summarize", summarize_node),
+    ("policy", policy_node),
+    ("draft", draft_node),
+    ("escalate", escalate_node),
+]:
+    builder.add_node(name, fn)
+
+# Fan-out: retrieve triggers BOTH summarize and policy in parallel!
+builder.add_edge(START, "retrieve")
+builder.add_edge("retrieve", "summarize")
+builder.add_edge("retrieve", "policy")
+
+# Fan-in: draft waits until BOTH parallel branches finish
+builder.add_edge(["summarize", "policy"], "draft")
+
+# Conditional edge with mapping
+builder.add_conditional_edges(
+    "draft",
+    route_after_draft,
+    {"escalate": "escalate", "retry_draft": "draft", END: END},
+)
+builder.add_edge("escalate", END)
+
+app = builder.compile()
 ```
-                 +----------+
-                 | classify |
-                 +----+-----+
-            conditional edge (reads severity)
-           +---------+---------+
-           |                   |
-           v                   v
-   +---------------+     +-----------+
-   | human approval|     | send auto |
-   +-------+-------+     +-----+-----+
-           |                   |
-           +----+--------+-----+
-                v
-               END
-```
 
-Parallel version:
+### How an Agent Loop Looks in LangGraph
+An agent loop is literally one conditional edge:
+- `agent_node` calls the LLM with tools → `tools_condition(state)` checks `if last_message.tool_calls: return "tools" else: return END` → `"tools"` has a fixed edge back to `"agent_node"`.
 
-```
-                +----------+
-                | retrieve |
-                +----+-----+
-          +----------+----------+
-          v          v          v
-     summarize   translate   check_policy
-          |          |          |
-          +----+-----+-----+---+
-               v   (merge: reducers combine)
-            +---------+
-            |  draft  |
-            +---------+
-```
+---
 
-## 6. Important Terms
+## Common Pitfalls
 
-- **Router function**: the function attached to a conditional edge; returns the name of the next node.
-- **Fan-out / fan-in**: split into branches / join branches.
-- **Super-step**: one round in which all parallel nodes execute together.
-- **Merge conflict resolution**: reducers decide how parallel updates combine (append = all kept).
+- **Multiple parallel nodes modifying a non-reducer key:** If both `summarize` and `policy` return `{"status": "done"}` without a reducer, LangGraph throws `InvalidUpdateError: Can receive only one value per step`. Use `Annotated[..., operator.add]` or distinct keys!
+- **Forgetting a loop exit condition / `recursion_limit`:** Always cap loop retries in state (e.g., `attempts < 3`) and pass `config={"recursion_limit": 20}` at invoke time.
 
-## 7. What happens internally?
+---
 
-After each step, LangGraph evaluates outgoing conditional edges against the latest state. For fan-out, all target nodes execute in the same super-step (concurrently); updates merge via reducers before the next step begins.
+## Hinglish Summary
 
-## 8. How is it different?
+**Conditional Edge** ek router function hai jo runtime par `state` padh kar batata hai agla node kaunsa chalega — isi se **branching** aur **agent loops** (`agent -> tools -> agent`) bante hain. **Parallel Fan-Out / Fan-In** mein ek node se multiple edges nikalte hain jo same super-step mein concurrently chalte hain aur aage kisi node par merge hote hain — bas dhyan rahe parallel branches alag keys update karein ya shared list par `operator.add` reducer laga ho!
 
-| | Fixed edge | Conditional edge |
-|---|---|---|
-| Next node | Always the same | Chosen from state at runtime |
-| Use for | Linear flows | Branching, escalation, retry paths |
+---
 
-| Agent chooses steps | Conditional edges |
-|---|---|
-| LLM decides dynamically | YOU define the conditions |
-| Flexible, unpredictable | Flexible but auditable |
+## Interview Corner
 
-## 9. Common Misunderstandings
+**Q1: How do parallel nodes share updates without overwriting each other in LangGraph?**
+> Either each parallel branch writes to its own distinct state key, or shared fields declare an explicit **reducer** (like `operator.add` for lists) so updates from all branches in the super-step are merged cleanly at fan-in.
 
-- ❌ "Conditional edges are an LLM decision." They're YOUR deterministic functions reading state — that's the point: controlled flexibility.
-- ❌ "Parallel nodes share live state." They see the same snapshot; merges happen at fan-in.
-- ❌ "Reducers are optional." Without append-type reducers, parallel branches overwrite each other's data.
+**Q2: How is a ReAct agent loop implemented in LangGraph?**
+> An `agent` node calls the LLM with tool schemas, a **conditional edge** checks whether the latest assistant message contains `tool_calls` (routing to a `tools` node or `END`), and a fixed edge routes `tools → agent` until `END` or `recursion_limit`.
 
-## 10. Connection to Previous
+---
 
-Previous: state, nodes, fixed edges. This file: making the graph adaptive (conditional) and fast (parallel).
-
-## 11. Connection to Next
-
-Adaptive graphs need memory across time — checkpoints and interrupts.
-
-## 12. One-Minute Explanation
-
-"Conditional edges are router functions attached to a node: they read the current state and return which node runs next — my deterministic logic, not the LLM's whim. Parallel branches fan out one state snapshot to several nodes that execute in the same super-step, and fan in by merging updates through field reducers — which is why append-reducers matter. Fixed edges handle linear flow, conditional edges handle branching, parallel handles independent work — together they express any orchestration pattern."
-
-## Hinglish Explanation
-
-Conditional edge matlab "signalman": state dekh kar decide karta hai agla node kaunsa chalega — ye aapka code hai, LLM ka nahi. Parallel branches matlab ek kaam ko 3 nodes pe ek saath bhejna (fan-out) aur unke results ko reducers se merge karna (fan-in). Fixed edge = seedha rasta, conditional edge = mod pe decision, parallel = speed.
+[← Previous: State, Nodes & Edges](./02-state-nodes-edges.md) | [Next: Checkpoints & HITL →](./04-checkpoints-hitl-architecture.md)

@@ -1,97 +1,82 @@
-# Why LLM Systems Fail: Timeouts & Rate Limits
+[← Previous: Module 10 Cheat Sheet](../10-multi-agent-systems/04-multi-agent-mental-model.md) | [Next: Retry, Backoff & Circuit Breaker →](./02-retry-backoff-circuit-breaker.md)
 
-## 1. What is it?
+# Why LLM Systems Fail: Timeouts, 429s & Model vs System Errors
 
-The real-world failure sources of any LLM-powered system:
-- **Timeout**: you stop waiting after N seconds even if no response came.
-- **Rate limit**: the provider rejects requests beyond your quota (e.g., "too many requests" — HTTP 429).
-- Plus: network errors, provider outages, invalid outputs, cost overruns.
+## TL;DR
 
-## 2. Why does it exist?
+Every LLM call crosses the internet to busy, GPU-bound external APIs — making failures normal, not rare. Separate failures into **System Errors** (timeouts, `429` rate limits, `5xx` outages — fixed via infra resilience) and **Model Errors** (`200 OK` returning malformed JSON or hallucinations — fixed via prompts, RAG, and validation). Never retry permanent `400`/`401` errors!
 
-Every LLM call is a network request to a busy, GPU-constrained external service. Unlike your local functions, it can be slow (seconds to minutes), rejected (limits), or fully down. A system that assumes "the call will succeed" will fall over the first busy minute.
+> **Analogy:** Ordering food delivery: sometimes the driver gets stuck in traffic (**timeout**), sometimes the kitchen is slammed (**429 rate limit**), sometimes the restaurant closed early (**503 outage**), and sometimes the food arrives cold/wrong (**model error**).
 
-## 3. Simple Mental Model
+---
 
-Ordering food delivery: sometimes it's late (timeout), sometimes the restaurant is at capacity (rate limit), sometimes the restaurant is closed (outage). A good customer has a plan for each — that plan is resilience.
+## Error Classification Matrix (Critical Rule)
 
-## 4. How it Works
-
-**Timeout:**
-```
-request sent -> [timer 30s] -> no response? -> ABORT and handle
-too short  = aborting requests that would have succeeded
-too long   = users hang, threads block
-typical:   10-60s depending on task (streaming changes this)
+```mermaid
+flowchart TD
+    F["LLM Call Failed / Bad Output"] --> T{"Error Type?"}
+    T -- "429 Rate Limit / Timeout / 5xx" --> SYS["Transient System Error\n-> Retry with Backoff + Jitter"]
+    T -- "400 Bad Request / 401 Auth / 403" --> PERM["Permanent Error\n-> DO NOT Retry! Fix code/key & Alert"]
+    T -- "200 OK but Invalid JSON / Hallucination" --> MOD["Model Error\n-> Validate + Retry w/ Feedback or Fallback"]
 ```
 
-**Rate limit:**
+| Error Category | HTTP / Signal | Retryable? | Root Fix |
+|---|---|---|---|
+| **Rate Limit** | `429 Too Many Requests` (RPM / TPM quota hit) | **Yes** (respect `Retry-After`!) | Exponential backoff + jitter, token bucket queue |
+| **Timeout** | Client timer expires (`15–30s` typical) | **Often** (with budget cap) | Streaming (lowers TTFB), smaller prompts, failover |
+| **Provider Outage** | `500`, `502`, `503`, `504` | **Yes** (short cap, then failover) | Circuit breaker + multi-provider failover |
+| **Client / Auth Bug** | `400`, `401`, `403`, `422` | **NEVER** | Fix API key, schema, or prompt overflow |
+| **Model / Content Error** | `200 OK` + broken JSON / empty / ungrounded | **Retry once w/ feedback** | Strict schema mode, RAG grounding, Pydantic check |
+
+---
+
+## Two Types of Rate Limits You Will Hit
+
+Providers don't just limit **RPM (Requests Per Minute)** — they also enforce **TPM (Tokens Per Minute)** and **Concurrency Limits**:
+- Sending a 50K-token prompt hits **TPM** even at 5 requests/minute!
+- Fanning out 30 parallel LangGraph nodes hits **concurrency/RPM** immediately!
+
+### Quick Python Error Classifier
+
+```python
+import httpx
+
+def is_retryable_status(status_code: int) -> bool:
+    """Only transient server/rate errors should be retried."""
+    return status_code in {408, 429, 500, 502, 503, 504}
+
+def handle_provider_error(exc: Exception) -> str:
+    if isinstance(exc, httpx.TimeoutException):
+        return "retry_transient"
+    if isinstance(exc, httpx.HTTPStatusError):
+        return "retry_transient" if is_retryable_status(exc.response.status_code) else "fail_fast_permanent"
+    return "fail_fast_permanent"
 ```
-quota exceeded (429 Too Many Requests)
-   |
-   v
-handle by: waiting + retrying later (respecting
-Retry-After header), queuing, or switching provider
-```
 
-## 5. ASCII: Failure sources in one picture
+---
 
-```
-Your app -> [network drop] -> [provider overload] -> [429 rate limit]
-                                      |
-                                 [slow model, long generation]
-                                      |
-                                 [timeout!]
-                                      |
-                                 [bad/invalid output]
-                                      |
-                                 [validation fails]
-```
+## Common Pitfalls
 
-## 6. Important Terms
+- **Retrying `429` immediately inside a tight `for` loop:** Firing 5 retries in 100ms makes rate-limiting worse and can trigger longer provider cooldown bans.
+- **Using infinite or 10-minute default SDK timeouts:** An interactive user won't wait 120 seconds — set tight timeouts (`15–30s`) or stream responses.
+- **Confusing HTTP `200` with task success:** An LLM can return `200 OK` with `"I cannot help"` or broken JSON — always validate response content separately.
 
-- **429 / 5xx**: rate-limit / server errors (transient — retryable).
-- **400 / 401 / 403**: bad request / auth errors (permanent — do NOT retry).
-- **Retry-After header**: provider's hint on how long to wait.
-- **Concurrency limits**: max parallel requests allowed.
-- **Model error vs system error** (interview classic):
+---
 
-| | Model error | System error |
-|---|---|---|
-| What | Wrong/bad CONTENT in response | Call itself fails (timeout, 429, 500) |
-| Layer | Semantic (model quality) | Infrastructure |
-| Fix | Prompts, RAG, validation, fallback answer | Retry, backoff, failover |
+## Hinglish Summary
 
-## 7. What happens internally?
+Har LLM call ek busy GPU server par network request hai, isliye failures normal hain. Do types yaad rakho: **System Errors** (timeout, `429` rate limit, `5xx` outage — inhe backoff + retry / failover se handle karo) aur **Model Errors** (HTTP `200 OK` aaya par JSON toot gaya ya jawab galat hai — inhe schema mode + Pydantic validation se pakdo). Aur golden rule: **`400` ya `401` permanent error kabhi retry mat karo** — sirf `429`, `timeout`, aur `5xx` retry hote hain!
 
-Providers enforce quotas per key/minute; when exceeded, requests are rejected before reaching the GPU. Timeouts live in YOUR HTTP client — the provider may still be working when you give up.
+---
 
-## 8. How is it different?
+## Interview Corner
 
-| | Timeout | Rate limit |
-|---|---|---|
-| Cause | Response too slow | Too many requests |
-| Fix | Adjust timeout, stream | Back off, queue, spread load |
-| Retryable? | Often (may succeed) | Yes — after waiting |
+**Q1: Explain the difference between a System Error and a Model Error in LLM apps.**
+> A **System Error** is an infrastructure failure where the API call fails to deliver a valid response (network timeout, HTTP `429`, `5xx`), solved with retries, backoff, circuit breakers, and failover. A **Model Error** returns HTTP `200`, but the generated content violates structure or grounding, solved via schema enforcement, RAG, validation, and targeted repair prompts.
 
-## 9. Common Misunderstandings
+**Q2: Why shouldn't you retry an HTTP `400 Bad Request` or `401 Unauthorized`?**
+> Those are deterministic permanent failures (invalid parameters, oversized context, or bad API key). Retrying them wastes time and compute without any chance of succeeding unless the payload or credentials change.
 
-- ❌ "Retrying a 429 immediately helps." It makes rate limiting WORSE — back off properly.
-- ❌ "Default timeouts are fine." Defaults are often 60s+ — too long for a user-facing chat.
-- ❌ "Retrying a 400 might work." Bad request/auth errors are permanent; retrying wastes money.
+---
 
-## 10. Connection to Previous
-
-Multi-agent systems multiply LLM calls — multiply failure chances. Resilience is the discipline of surviving them.
-
-## 11. Connection to Next
-
-First defensive mechanism: **retries** — and how to space them (exponential backoff).
-
-## 12. One-Minute Explanation
-
-"LLM calls fail for infrastructure reasons — timeouts, network drops, rate limits (HTTP 429), provider outages — and for quality reasons — bad content that fails validation. I distinguish model errors from system errors: content problems are fixed with prompts, RAG, and validation; infrastructure problems are fixed with timeouts, retries, backoff, and failover. And I never retry permanent errors like 400/401 — only transient ones like 429 and 5xx, always with backoff."
-
-## Hinglish Explanation
-
-LLM call ek network request hai busy external service par — isliye timeout (response na aana), 429 (rate limit — bahut zyada requests), aur provider down ho sakta hai. Do alag tarah ke errors yaad rakho: system error (call hi fail — retry/failover se fix) aur model error (jawab ka content galat — prompt/RAG/validation se fix). 400/401 permanent hote hain — unhe retry mat karo.
+[← Previous: Module 10 Cheat Sheet](../10-multi-agent-systems/04-multi-agent-mental-model.md) | [Next: Retry, Backoff & Circuit Breaker →](./02-retry-backoff-circuit-breaker.md)

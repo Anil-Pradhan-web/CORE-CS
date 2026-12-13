@@ -1,76 +1,96 @@
-# Provider Abstraction + LLM Integration Mental Model
+[← Previous: Cost, Streaming, Async & Caching](./03-model-cost-streaming-async.md) | [Next: Embeddings & Why Keyword Search Fails →](../04-semantic-search/01-why-keyword-search-fails-and-embeddings.md)
 
-## 1. What is it?
+# Provider Abstraction & Module 03 Cheat Sheet
 
-**Provider abstraction**: designing your app so the LLM provider (OpenAI / Anthropic / Gemini / Groq / OpenRouter) sits behind one interface — you can swap providers by changing config, not rewriting code.
+## TL;DR
 
-## 2. Why does it exist?
+**Provider Abstraction** wraps vendor SDKs (OpenAI, Gemini, Anthropic, Groq) behind one internal `LLMService` interface (Adapter pattern) or a unified gateway (LiteLLM / OpenRouter). Your RAG/Agent code talks only to your interface — making provider swaps, A/B testing, mocking in tests, and outage **failover** one config change instead of a codebase rewrite.
 
-Providers have different APIs, pricing, rate limits, and outage risks. Hard-coding one provider couples your whole product to their uptime and prices. Abstraction gives you: easy swaps, failover (resilience folder), cost optimization, and vendor independence.
+> **Analogy:** Like a universal travel power adapter (or the Repository pattern in backend DBs): your application plugs into one consistent socket while adapters translate to each vendor's plug.
 
-## 3. Simple Mental Model
+---
 
-Like a power adapter: your app speaks ONE plug format; an adapter converts it to any wall socket. Or like a repository pattern in backend dev — business logic never talks to the DB driver directly.
+## Architecture: Decoupling App Logic from Vendors
 
-## 4. How it Works (conceptually)
-
-```
-Your app code  ->  your own LLMService interface
-                        (chat(messages, options) -> response)
-                        |
-        +---------------+----------------+
-        |               |                |
-   OpenAIAdapter   GeminiAdapter   GroqAdapter
+```mermaid
+flowchart TD
+    App["RAG / Agents / Business Logic"] --> Interface["LLMProvider Protocol\ncomplete(messages, model, schema) -> LLMResponse"]
+    Interface --> A1["OpenAIAdapter"]
+    Interface --> A2["GeminiAdapter"]
+    Interface --> A3["MockTestAdapter\n(Free deterministic unit tests!)"]
 ```
 
-Each adapter translates the same logical call into that provider's request format.
+---
 
-## 5. ASCII: Where abstraction sits
+## Real Python Interface + Adapters
 
+```python
+from dataclasses import dataclass
+from typing import Protocol
+
+@dataclass
+class LLMResponse:
+    text: str
+    input_tokens: int
+    output_tokens: int
+    provider: str
+
+class LLMProvider(Protocol):
+    async def generate(self, messages: list[dict], temperature: float = 0.0) -> LLMResponse:
+        ...
+
+class OpenAIAdapter:
+    def __init__(self, client, model: str = "gpt-4o-mini"):
+        self.client = client
+        self.model = model
+
+    async def generate(self, messages: list[dict], temperature: float = 0.0) -> LLMResponse:
+        res = await self.client.chat.completions.create(
+            model=self.model, messages=messages, temperature=temperature
+        )
+        return LLMResponse(
+            text=res.choices[0].message.content or "",
+            input_tokens=res.usage.prompt_tokens,
+            output_tokens=res.usage.completion_tokens,
+            provider="openai",
+        )
+
+class MockTestAdapter:
+    async def generate(self, messages: list[dict], temperature: float = 0.0) -> LLMResponse:
+        return LLMResponse(text='{"status": "ok"}', input_tokens=10, output_tokens=5, provider="mock")
 ```
-Agents / RAG / App logic
-          |
-          v
-   LLMService (interface)
-          |
-    +-----+------+------+
-    v     v      v      v
- OpenAI Anthropic Groq  OpenRouter
-```
 
-## 6. Important Terms
+### Build Your Own Adapter vs Gateway (LiteLLM / OpenRouter)
 
-- **Adapter pattern**: a class wrapping one provider behind a common interface.
-- **OpenRouter-style gateway**: a service that already unifies many providers behind one API.
-- **Capability matrix**: which provider supports tools, schema output, streaming, context size, cost.
+| Approach | Pros | Cons | Best When |
+|---|---|---|---|
+| **Custom `LLMProvider` class** | Zero lock-in, exact control over retries/telemetry | You maintain each SDK mapping | Small/medium Python backends wanting clean architecture |
+| **Gateway (LiteLLM / OpenRouter)** | 100+ models behind one OpenAI-compatible API | Extra dependency / proxy hop | Rapid experimentation, multi-vendor fallback out of the box |
 
-## 7. What happens internally?
+---
 
-Your interface receives a logical request → the chosen adapter maps parameters (model name, temperature, tools) to the provider's format → sends → maps the response back to your common shape.
+## Module 03 Integration Checklist
 
-## 8. How is it different?
+- [ ] API keys live exclusively on the backend (never in browser/mobile code).
+- [ ] Every call sets explicit `timeout` and `max_tokens`.
+- [ ] `finish_reason` and `usage` are inspected and logged on every call.
+- [ ] Chat history trims older turns while pinning the `system` message.
+- [ ] Async client (`AsyncOpenAI`) + SSE streaming used for concurrent user-facing routes.
+- [ ] Static prompt prefix sits at the top to benefit from Prompt Caching.
+- [ ] Business logic depends on an `LLMProvider` interface, not raw vendor SDKs.
 
-| | Direct SDK calls | Abstracted layer |
-|---|---|---|
-| Speed to build | Faster initially | Slightly more setup |
-| Provider swap | Rewrite everywhere | Config change |
-| Failover possible | Hard | Natural (resilience!) |
-| Testing | Real calls needed | Inject a mock adapter |
+---
 
-## 9. Common Misunderstandings
+## Hinglish Summary
 
-- ❌ "Abstraction hides provider-specific powers." Good interfaces expose optional capability flags instead.
-- ❌ "It's unnecessary early." It's cheap to add at the start and painful to retrofit when the first outage hits.
-- ❌ "Abstraction = resilience." Abstraction ENABLES failover; resilience logic (retries, breakers) is a separate layer — next folder topics build on this.
+Kabhi bhi poori app mein directly `openai.chat...` hardcode mat karo — ek common **`LLMProvider` interface (Adapter pattern)** banao jiske piche OpenAI, Gemini, Anthropic ya test ke liye `MockAdapter` lag sake. Isse 3 bade fayde milte hain: **1)** Ek vendor down ho toh config badal kar turant **failover** kar sakte ho, **2)** Unit tests bina paise kharch kiye mock adapter par chalte hain, aur **3)** Cost/model compare karna easy ho jata hai.
 
-## 10. Connection to Previous
+---
 
-Previous: the mechanics of calls (roles, cost, streaming, async). Abstraction wraps all of that behind one clean interface.
+## Mini Practice Challenge
 
-## 11. Connection to Next
+Take `OpenAIAdapter` above and write a second `GeminiAdapter` (or `MockFailingAdapter`) implementing the exact same `LLMProvider` protocol, then write a helper `generate_with_fallback(providers: list[LLMProvider], messages)` that tries Provider 1 and cleanly falls back to Provider 2 if Provider 1 raises a timeout/5xx error.
 
-The LLM knows nothing about your data. To fix that, text must become searchable-by-meaning — **embeddings** (semantic search folder).
+---
 
-## 12. One-Minute Explanation
-
-"Provider abstraction means my app depends on my own LLMService interface, with one adapter class per provider translating requests. Like the repository pattern for databases, this decouples business logic from vendor APIs — so I can switch providers, route by cost or capability, and later add failover, without touching app logic. It's the foundation that resilience mechanisms like failover are built on."
+[← Previous: Cost, Streaming, Async & Caching](./03-model-cost-streaming-async.md) | [Next: Embeddings & Why Keyword Search Fails →](../04-semantic-search/01-why-keyword-search-fails-and-embeddings.md)

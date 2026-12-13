@@ -1,87 +1,71 @@
-# RAG Failure Modes, RAG vs Fine-tuning & Mental Model
+[← Previous: Retrieval & Generation](./04-retrieval-injection-generation.md) | [Next: Advanced RAG: Hybrid Search & Reranking →](./06-advanced-rag-hybrid-reranking.md)
 
-## 1. What is it?
+# RAG Failure Modes, RAG vs Fine-Tuning & Module 05 Cheat Sheet
 
-A close look at why RAG systems fail in production, when to choose RAG vs fine-tuning, and the folder's one-page mental model.
+## TL;DR
 
-## 2. Why does it exist?
+When RAG fails, **debug in pipeline order: Retrieval first, Context Injection second, Generation third.** Use **RAG** for changing facts and source citations, **Fine-Tuning** for fixed output style/domain behavior, and **both** when you need specialized tone grounded in live company knowledge.
 
-Most "RAG doesn't work" complaints are actually one of a handful of specific, fixable failure modes.
+---
 
-## 3. Simple Mental Model
+## Diagnostic Pipeline: Where Did RAG Fail?
 
-RAG is a chain: **right chunk → right prompt → faithful model**. Any broken link = bad answer.
-
-## 4. The Failure Modes
-
-| Failure | What happens | Fix |
-|---|---|---|
-| Bad chunking | Retrieved text is half-sentences | Better strategy, overlap |
-| Retrieval miss | Relevant chunk exists but isn't fetched | Better embeddings, hybrid search, re-ranking |
-| Retrieval noise | Many irrelevant chunks drown the good one | Top-k tuning, thresholds, re-rank |
-| Embedding mismatch | Docs and query use different models | One model everywhere |
-| Stale data | Docs outdated | Re-index pipeline |
-| Context overflow | Too many chunks | Limit top-k |
-| Ignored context | LLM answers from memory anyway | Strong grounding instruction |
-| No "don't know" | Model invents when context lacks the answer | Explicit escape instruction |
-
-## 5. ASCII: Where failures live
-
-```
-Docs -> [chunking] -> vectors -> [retrieval] -> [prompt] -> [LLM] -> answer
-          FAIL 1                 FAIL 2        FAIL 3     FAIL 4
+```mermaid
+flowchart LR
+    Q["User Query\nGives Bad Answer"] --> F1{"1. Did the right chunk\nexist & get chunked cleanly?"}
+    F1 -- "No" --> FIX1["Fix Ingestion:\nPDF/table parsing, chunk size, overlap"]
+    F1 -- "Yes" --> F2{"2. Was the right chunk\nin retrieved top-k?"}
+    F2 -- "No" --> FIX2["Fix Retrieval:\nHybrid search, reranker, query rewrite"]
+    F2 -- "Yes" --> F3{"3. Did LLM follow\nthe retrieved chunk?"}
+    F3 -- "No" --> FIX3["Fix Generation:\nStronger grounding, escape hatch, better model"]
 ```
 
-Debug in this order: was the right chunk retrieved? (Check retrieval first — it's the most common culprit.)
+---
 
-## 6. RAG vs Fine-tuning — the decision table
+## Complete Failure Modes & Fixes Table
 
-| Need | Choose |
-|---|---|
-| LLM must know YOUR changing documents | RAG |
-| LLM must cite sources | RAG |
-| LLM must always output a specific style/format | Fine-tuning |
-| LLM must master a niche domain's vocabulary | Fine-tuning (or both) |
-| Knowledge changes weekly | RAG, always |
-| Best of both | Fine-tune for style + RAG for facts |
+| Stage | Failure Mode | Symptom | Concrete Fix |
+|---|---|---|---|
+| **Ingestion** | Broken PDF/table parsing | Tables turn into scrambled numbers | Use layout-aware parser (Docling / PyMuPDF4LLM) |
+| **Chunking** | Sentence/context cut mid-thought | Chunk lacks subject or condition | Add overlap, markdown headers, or **Parent-Document** chunking |
+| **Indexing** | Embedding model mismatch | Completely irrelevant results | Re-index corpus with one consistent embedding model |
+| **Retrieval** | **Keyword miss** (exact ID/error code) | Searching `"ERR_504"` fails semantically | Add **Hybrid Search** (BM25 + Dense Vector) |
+| **Retrieval** | **Noise / Low Precision** | Good chunk ranked #14, cut off at `top_k=5` | Retrieve `top_20`, add **Cross-Encoder Re-ranker** -> keep top `5` |
+| **Generation** | Ignored context / Hallucination | LLM answers from memory or extrapolates | `temperature=0`, explicit escape hatch, enforce citations |
 
-## 7. The One-Page RAG Mental Model
+---
 
-```
-OFFLINE:  docs -> clean -> chunk -> embed -> vector DB
-ONLINE:   question -> embed -> search -> top-k
-          -> prompt(rules + labeled context + question)
-          -> LLM -> grounded answer + citations
-DEBUG:    retrieval first, then prompt, then model
-```
+## RAG vs Fine-Tuning Decision Table
 
-## 8. How RAG connects to everything before it
+| Requirement | Pick **RAG** | Pick **Fine-Tuning** | Pick **Both** |
+|---|---|---|---|
+| Data changes daily/weekly (docs, tickets, prices) | **Yes** | No | — |
+| Need exact source links / citations | **Yes** | No | — |
+| Enforce consistent medical/legal tone or custom JSON style | Weak | **Yes** | **Yes** |
+| Company docs + strict domain jargon/style | — | — | **Yes** (Fine-tune style + RAG for facts) |
 
-```
-LLM calls (integration) + embeddings/vector search (semantic search)
-        = RAG
-```
+---
 
-RAG is the first "architecture" you've built — two systems composed together.
+## Hinglish Summary
 
-## 9. Common Misunderstandings
+RAG debug karne ka golden rule: **hamesha Retrieval pehle check karo, LLM baad mein.** Agar sahi chunk fetch hi nahi hua (chunking toot gayi, exact keyword miss hua, ya top-k mein niche reh gaya), toh LLM bechara kya karega? **RAG vs Fine-Tuning** ka rule bhi simple hai: fresh/private **facts aur citations** chahiye toh **RAG**; fixed **style, format ya domain jargon** sikhana hai toh **Fine-Tuning**; aur enterprise systems mein aksar dono saath use hote hain.
 
-- ❌ "RAG is a product you buy." It's an architecture you design; every knob (chunk, k, ranker) is yours to tune.
-- ❌ "If the doc exists, RAG will find it." Only if chunking + embeddings + search are healthy.
-- ❌ "RAG removes hallucination." It *reduces* it for retrieved facts; the model can still misread or extrapolate.
+---
 
-## 10. Connection to Previous
+## Mini Practice Challenge
 
-Previous: the retrieval-injection-generation flow. This file makes you able to *diagnose* it like an engineer.
+Your RAG bot for an e-commerce store answers *"What is the warranty on SKU-8841?"* with *"I don't know"*, even though `catalog.pdf` has a row `"SKU-8841 | 2 Years"`. List the 3 diagnostic checks you run in exact order (parsing → retrieval rank → prompt) to find the broken link.
 
-## 11. Connection to Next
+---
 
-RAG gives the LLM knowledge — but the LLM still can't *do* anything (check live stock, send email, call your API). Next: **Tool Calling**.
+## Interview Corner
 
-## 12. One-Minute Explanation
+**Q1: Why can't fine-tuning replace RAG for company knowledge bases?**
+> Fine-tuning encodes knowledge fuzzily into weights (it cannot guarantee verbatim facts or cite sources), goes stale the moment a document updates, and risks leaking data across user permissions — whereas RAG updates instantly and enforces per-user metadata filtering.
 
-"RAG failures cluster in four places: bad chunking, retrieval misses or noise, weak context injection, and the model ignoring or overreaching beyond context. I debug retrieval first. RAG vs fine-tuning is a simple decision: changing facts and citations → RAG; fixed style and domain behavior → fine-tuning; often both. Conceptually RAG is just LLM integration plus semantic search composed into one architecture — and that 'compose simple systems' pattern is what the rest of this curriculum builds on."
+**Q2: What is the difference between a retrieval miss and a generation failure?**
+> A **retrieval miss** means the needed ground-truth chunk was never returned in `top_k`. A **generation failure** means the right chunk *was* in the prompt, yet the LLM ignored it, misread it, or hallucinated beyond it.
 
-## Hinglish Explanation
+---
 
-RAG fail hone ke 4 main kaaran: galat chunking, retrieval miss (correct chunk fetch hi nahi hua), prompt mein sahi context na jana, ya LLM context ignore karke khud se jhooth bolna. Debug hamesha retrieval se shuru karo. Rule yaad rakho: facts/citations chahiye to RAG, style/domain behavior chahiye to fine-tuning — dono saath bhi use ho sakte hain.
+[← Previous: Retrieval & Generation](./04-retrieval-injection-generation.md) | [Next: Advanced RAG: Hybrid Search & Reranking →](./06-advanced-rag-hybrid-reranking.md)

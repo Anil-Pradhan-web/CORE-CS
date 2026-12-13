@@ -1,102 +1,70 @@
-# Shared State, Communication, Failure & Recovery, When to Use Multi-Agent
+[← Previous: Multi-Agent Patterns](./02-multi-agent-patterns.md) | [Next: Module 10 Cheat Sheet →](./04-multi-agent-mental-model.md)
 
-## 1. What is it?
+# Shared State, Failure Cascades & When to Use Multi-Agent
 
-- **Shared state & communication**: how agents exchange information — a common state object, messages between agents, or handoff payloads.
-- **Agent failure & recovery**: what happens when one agent fails or produces garbage — and how the system recovers.
-- **When to use multi-agent**: the final honest decision guide.
+## TL;DR
 
-## 2. Why does it exist?
+Unconstrained agent chatter turns one mistake into a **hallucination cascade**. Design explicit communication via **typed shared state (whiteboard)** or **scoped handoff payloads** (pass summaries, not raw logs), validate outputs between agent boundaries, and follow the complexity ladder: `Single Prompt → Workflow → Single Agent → Multi-Agent`.
 
-Agents don't share a brain. Without explicit communication design, agents contradict each other, repeat work, or build on hallucinations. And a team is only as reliable as its weakest member's failure handling.
+> **Analogy:** A relay team doesn't shout their entire inner monologue while running — Runner 1 hands a clean baton (**typed state / summary**) to Runner 2, and a coach catches dropped batons (**boundary validation & fallback**).
 
-## 3. Simple Mental Model
+---
 
-Shared state = the team's whiteboard everyone reads/writes. Communication = meetings (direct messages between agents). Failure handling = the backup plan when a teammate calls in sick.
+## Communication Models: Shared State vs Scoped Handoff
 
-## 4. How Communication Works
+| Model | How Data Moves | Watch Out For |
+|---|---|---|
+| **Shared State (`TypedDict`)** | All agents read/write named keys on one graph state | Context bloat if every agent dumps raw logs into `messages` |
+| **Scoped Subagent Invocation (Tool-as-Agent)** | Parent invokes Child Agent like a tool; Child runs in clean context and returns **only final summary** | Parent loses granular intermediate details unless explicitly returned |
 
-```
-Option 1 - SHARED STATE (most common):
-  all agents read/write one state object
-  {question, research, draft, review, errors}
+**Pro Pattern — Subagent as a Tool:** Wrapping a specialized Researcher agent as a tool called by a Main Agent keeps the Main Agent's context window spotless!
 
-Option 2 - DIRECT MESSAGE:
-  agent A's output = agent B's input (message passing)
+---
 
-Option 3 - BLACKBOARD (lightweight shared memory):
-  agents post findings; others read when relevant
-```
+## How Failures Cascade (And How to Stop Them)
 
-```
-Risks: conflicting writes (solved by reducers),
-       context bloat (agent reads everything),
-       and building on another agent's hallucination.
-```
+```mermaid
+flowchart LR
+    A1["Researcher Agent\nHallucinates API Flag"] -->|"No boundary check"| A2["Coder Agent\nWrites Broken Code"]
+    A2 -->|"Passes along"| A3["Reviewer Approves\nWasted 12 LLM Calls!"]
 
-## 5. ASCII: Failure in a team
-
-```
-   supervisor -> researcher -> coder --> FAILS (bad tool / bad output)
-                                   |
-                    +--------------+---------------+
-                    v              v               v
-              retry coder    different agent   fallback path
-              (same task)    (more capable)    (partial result
-                                               + human review)
-   supervisor should ALWAYS have a plan for each specialist failing
+    B1["Researcher Agent"] -->|"Schema + Source Check"| G{"Valid Citations?"}
+    G -- "No" --> R["Retry / Fallback / Alert"]
+    G -- "Yes" --> B2["Coder Agent\nRuns Tests in Sandbox"]
 ```
 
-## 6. Failure Handling Patterns
+### Failure Recovery Playbook Across Agents
 
-| Failure | Response |
+| Failure Type | Recovery Action |
 |---|---|
-| Transient (timeout, rate limit) | Retry with backoff |
-| Bad output | Validation + one retry with feedback ("your JSON was invalid") |
-| Agent stuck/loops | Supervisor overrides, re-routes, or skips |
-| Agent unavailable | Failover to another agent/model |
-| All failed | Degrade: partial answer + human alert |
+| **Agent returns malformed output** | Pydantic validation + 1 feedback retry (`"Field X missing, retry"`) |
+| **Specialist stuck in loop** | Supervisor / Orchestrator stops at `max_steps` and skips or routes to fallback |
+| **Hallucination between agents** | Require **tool-verified evidence / citations** in shared state before next agent acts |
+| **Provider timeout / rate limit** | Per-call retries, circuit breaker, and model failover (Module 11) |
 
-## 7. The Honest Decision Guide
+---
 
-```
-Use multi-agent ONLY when at least one is true:
-  [ ] genuine distinct specializations needed
-  [ ] task too big for one context window
-  [ ] independent parallel opinions add real value
-  [ ] isolation needed (security/separation of concerns)
+## Common Pitfalls
 
-Otherwise prefer (in order):
-  single prompt -> workflow -> single agent -> multi-agent
-  (each step right = cheaper, faster, easier to debug)
-```
+- **Treating multi-agent as automatic redundancy:** Adding 3 agents increases total failure surface unless recovery and validation live between them.
+- **Letting agents "brainstorm freely" in open-ended chat rooms:** Unbounded group-chat loops burn massive tokens and drift off-goal; always use explicit state contracts and turn caps.
 
-## 8. How is it different?
+---
 
-| Shared state | Message passing |
-|---|---|
-| One source of truth | Explicit point-to-point |
-| Risk: bloat/conflicts | Risk: lost context |
-| Natural in LangGraph | Natural in handoff patterns |
+## Hinglish Summary
 
-## 9. Common Misunderstandings
+Multi-agent systems mein sabse bada khatra **Hallucination Cascade** hai — agar Agent 1 ne galat fact diya aur boundary par validation nahi hui, toh Agent 2 aur 3 usi jhooth par poori building bana denge! Isliye agents ko free-form chat karwane ke bajay **typed Shared State** ya **Scoped Tool-as-Agent** (sirf clean summary wapas lo, poori noisy history nahi) use karo, aur har agent ke beech schema/citation validation lagao.
 
-- ❌ "Agents should talk freely like humans." Unstructured chatter multiplies errors — design the interfaces.
-- ❌ "A failing agent will fix itself." Recovery must be DESIGNED (retry/re-route/fallback).
-- ❌ "Multi-agent is more reliable (redundancy!)." More components = more failure points, unless recovery is designed in.
+---
 
-## 10. Connection to Previous
+## Interview Corner
 
-Previous: coordination patterns. This file: the data flow and failure reality that make those patterns production-safe.
+**Q1: How do you prevent Agent A's noisy tool history from blowing up Agent B's context window?**
+> Isolate each subagent's internal message history inside its own local scope (or treat the subagent as a tool call) and write **only a concise structured result / summary** into the shared parent state.
 
-## 11. Connection to Next
+**Q2: What is a hallucination cascade in multi-agent systems and how do you mitigate it?**
+> It occurs when an upstream agent invents facts or drops constraints and downstream agents treat that unverified output as truth. Mitigate it with deterministic validation (Pydantic schemas, code/test runners), required citations in state, and bounded retries/HITL gates.
 
-Everything you've built — LLM, RAG, tools, agents, graphs — must survive the real world: timeouts, rate limits, provider outages. Final folder: **resilience**.
+---
 
-## 12. One-Minute Explanation
-
-"Multi-agent communication is designed, not improvised: usually a shared state object with reducers resolving write conflicts, sometimes direct message passing or handoff payloads. Failures need designed recovery: retries for transient errors, validation-with-feedback for bad outputs, supervisor override for stuck agents, failover to another agent, and human alerts as the last resort. And the honest rule: choose multi-agent only for real specialization, context limits, or valuable parallel opinions — otherwise prefer a single prompt, workflow, or single agent."
-
-## Hinglish Explanation
-
-Agents ke beech communication design karke hoti hai — sabse common hai ek shared state (team ka whiteboard) jo sab padhte/likhte hain, conflicts reducers se solve hote hain. Koi agent fail ho to recovery plan pehle se hona chahiye: retry, doosre agent pe failover, ya human ko alert. Aur yaad rakho — multi-agent team redundancy NAHI laata; bina recovery design ke components badhne se failure points badhte hain.
+[← Previous: Multi-Agent Patterns](./02-multi-agent-patterns.md) | [Next: Module 10 Cheat Sheet →](./04-multi-agent-mental-model.md)

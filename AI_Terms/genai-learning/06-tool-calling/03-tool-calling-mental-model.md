@@ -1,89 +1,51 @@
-# Tool Calling — Mental Model (Folder Summary)
+[← Previous: Tool Schemas, Validation & Auth](./02-schema-lifecycle-validation.md) | [Next: What is an Agent? →](../07-agentic-ai/01-what-is-an-agent.md)
 
-## 1. What is it?
+# Module 06 Cheat Sheet: Tool Calling
 
-One page compressing tool calling into a single picture.
+## TL;DR
 
-## 2. Why this summary exists
+**LLM = Decider** (picks tool + guesses arguments); **Your Code = Executor** (validates schema, enforces auth, runs logic, returns result). Wrap this single round-trip inside a model-controlled loop and you step into **Agentic AI**.
 
-Three files → one recallable diagram.
+---
 
-## 3. The Mental Model
+## End-to-End Tool Loop Summary
 
-```
-LLM = the DECIDER (which tool? which arguments?)
-YOUR CODE = the EXECUTOR (validate, run, return result)
-```
-
-The LLM never runs anything. It negotiates with your code in a structured way.
-
-## 4. The Complete Round-Trip
-
-```
-User question
-     |
-     v
-+------ schemas + messages ------+
-|              LLM               |
-+------+-------------------------+
-       | tool call {name, args}
-       v
-  [validate] --invalid--> error message back to LLM
-       | valid
-       v
-  [execute] real function (DB / API / action)
-       |
-       v
-  result message
-       |
-       v
-  LLM final answer (or another tool call -> repeat)
+```mermaid
+flowchart LR
+    U["User Prompt"] --> LLM["LLM + Tool Schemas"]
+    LLM -->|"finish_reason='tool_calls'"| V["Validate + Server Auth"]
+    V -->|"Invalid"| E["Return error JSON"] --> LLM
+    V -->|"Valid"| RUN["Execute Function"] --> R["Return tool result"] --> LLM
+    LLM -->|"finish_reason='stop'"| OUT["Final Answer"]
 ```
 
-## 5. Key Design Rules
+---
 
-| Rule | Why |
+## 5 Golden Rules for Production Tools
+
+| Rule | Why It Matters |
 |---|---|
-| Write rich descriptions | Only thing the model knows |
-| Validate every argument | Model-generated = untrusted |
-| Return errors as messages | LLM can recover gracefully |
-| Auth in code, never in LLM | LLM must not grant permissions |
-| Confirm dangerous actions | Irreversible actions need a human |
+| **1. Crystal-clear descriptions + examples** | Description is the *only* thing the LLM reads to pick tools |
+| **2. Keep tool count small (`<= 15`)** | Too many overlapping schemas confuse selection and waste tokens |
+| **3. Pydantic-validate all arguments** | LLMs hallucinate field names, date formats, and types |
+| **4. Enforce auth & tenant ID server-side** | Never let the LLM control `user_id` or permissions |
+| **5. Confirm destructive writes + cap retries** | Prevent infinite retry loops or accidental deletions/payments |
 
-## 6. Important Terms recap
+---
 
-Tool, schema, description, arguments, tool call, tool result, round-trip, validation, authorization, finish_reason="tool_calls".
+## Hinglish Summary
 
-## 7. Internals recap
+Tool calling ka poora saar: **LLM sirf decide karta hai, execute aapka code karta hai.** Clear descriptions likho, kam aur sharp tools expose karo, har argument Pydantic se check karo, security/auth hamesha server-side rakho, aur errors ko crash ki jagah structured error message ke roop mein wapas LLM ko bhejo. Isi single round-trip ko `while` loop mein daal doge toh agla chapter (**Agentic AI**) shuru hota hai!
 
-Schemas travel in the request; the fine-tuned model emits structured tool calls; the provider parses them; your loop completes the cycle.
+---
 
-## 8. Comparisons recap
+## Mini Practice Challenge
 
-| RAG | Tools |
-|---|---|
-| Gives knowledge | Gives action/live data |
+Design 2 Python tool schemas + Pydantic models for a simple student portal:
+1. `get_exam_schedule(course_code: str)` (read-only)
+2. `drop_course(course_code: str, confirm: bool)` (destructive)
+Write a dispatcher function that validates both with Pydantic, blocks `drop_course` unless `confirm=True` (returning a clear error-as-message asking for user confirmation), and pulls `student_id` strictly from a server parameter.
 
-| Tool calling | Agent |
-|---|---|
-| One round-trip | Self-directed loop of round-trips |
+---
 
-| LLM | Your code |
-|---|---|
-| Decides | Executes + validates + authorizes |
-
-## 9. Common Misunderstandings recap
-
-The LLM never executes; descriptions matter enormously; security is never the LLM's job.
-
-## 10. Connection to Previous
-
-RAG completed "LLM + knowledge". Tools complete "LLM + actions". The LLM can now know and do.
-
-## 11. Connection to Next
-
-Give the model a goal, tools, and a loop where it observes results and decides the next step — that loop is an **agent**.
-
-## 12. One-Minute Explanation
-
-"Tool calling splits responsibility: the LLM decides which function to call and with what arguments; my code validates, authorizes, executes, and returns results as messages. One round-trip is tool calling; a self-directed loop of think-act-observe is an agent. Combined with RAG — knowledge — the LLM can now both know and do, which is exactly the substrate agents are built on."
+[← Previous: Tool Schemas, Validation & Auth](./02-schema-lifecycle-validation.md) | [Next: What is an Agent? →](../07-agentic-ai/01-what-is-an-agent.md)

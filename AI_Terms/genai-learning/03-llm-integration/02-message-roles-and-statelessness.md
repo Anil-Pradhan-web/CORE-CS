@@ -1,88 +1,103 @@
-# System, User & Assistant Messages
+[← Previous: LLM API & Lifecycle](./01-llm-api-and-lifecycle.md) | [Next: Cost, Streaming, Async & Caching →](./03-model-cost-streaming-async.md)
 
-## 1. What is it?
+# Message Roles, Statelessness & History Management
 
-An LLM chat request contains a list of messages, each with a role:
+## TL;DR
 
-- **system**: instructions from the APP (behavior, rules, persona). Usually hidden from the user.
-- **user**: what the end user says.
-- **assistant**: the model's previous replies (sent back in later requests).
+LLM APIs are **100% stateless** — the server forgets everything the moment a request ends. Chat "memory" is an illusion created by your backend storing conversation history in a DB/Redis and **re-sending the `messages` array** (`system`, `user`, `assistant`, `tool`) on every turn.
 
-## 2. Why does it exist?
+> **Analogy:** Calling an LLM is like talking to a consultant who loses memory after every phone call. To continue a conversation, you must hand them the entire written transcript from Turn 1 before asking Turn 5's question.
 
-One flat text blob can't separate "app rules" from "user input". Roles give the model a clear frame: whose voice is speaking, and which words are rules vs data.
+---
 
-## 3. Simple Mental Model
+## The 4 Message Roles
 
-System = the manager's briefing note pinned above the chat. User = the customer talking. Assistant = the reply. The model sees the whole transcript every time.
-
-## 4. How it Works
-
-```
-messages = [
-  {role:"system",    content:"You are a banking support agent. Never give investment advice."},
-  {role:"user",      content:"What is a fixed deposit?"},
-  {role:"assistant", content:"A fixed deposit is..."},   <- from a previous call
-  {role:"user",      content:"And is it better than mutual funds?"}
-]
-```
-
-Each new request re-sends the whole history — the model has NO memory between API calls.
-
-## 5. ASCII: Stateless memory illusion
-
-```
-Call 1: [system, user1]            -> assistant1
-Call 2: [system, user1, asst1, user2] -> assistant2
-Call 3: [system, ...everything..., user3] -> assistant3
-
-Memory? NO. The app re-sends history every time.
-Context window fills up -> must trim/summarize old messages.
-```
-
-## 6. Important Terms
-
-- **Stateless**: the API remembers nothing between calls; your app owns the history.
-- **Conversation history**: the messages array your backend stores (DB/cache).
-- **Context management**: trimming/summarizing history as it approaches the token limit.
-
-## 7. What happens internally?
-
-All messages are concatenated into one token sequence with role markers. Attention treats system instructions as the frame; the model generates the next "assistant" turn.
-
-## 8. How is it different?
-
-### Prompt vs System Prompt (common confusion!)
-
-| | Prompt (general) | System Prompt |
+| Role | Who Creates It | Purpose |
 |---|---|---|
-| Who writes | Anyone, any message | The app developer |
-| When | Per request | Fixed, app-level |
-| User sees it | Yes | Usually no |
-| Purpose | One specific task | Persistent behavior/rules |
+| `system` (or `developer`) | Your backend | Fixed app instructions, persona, safety rules, output constraints |
+| `user` | End user | The user's input or query (plus RAG context injected by app) |
+| `assistant` | Model (replayed by backend) | Previous replies or tool-call requests from earlier turns |
+| `tool` | Your backend | Result/error returned after executing a tool requested by `assistant` |
 
-### Memory vs Context
+---
 
-| Memory | Context |
-|---|---|
-| Stored across sessions (DB, vector store) | Only within one request |
-| App-managed | Sent each call |
-| Long-term | Short-term window |
+## How Stateless Memory Works Across Turns
 
-## 9. Common Misunderstandings
+Notice how **input tokens grow linearly/quadratically across turns** unless you trim old turns:
 
-- ❌ "The model remembers our chat." It doesn't — your app re-sends history.
-- ❌ "System prompt is a special hidden channel." It's just text with a special role — and it can leak or be overridden by clever attacks, so put hard rules in code too.
-- ❌ "User messages and system have equal authority." System usually dominates, but defense-in-depth matters (see prompt injection later).
+```mermaid
+sequenceDiagram
+    participant App as Your Backend (+ DB)
+    participant LLM as Stateless LLM API
 
-## 10. Connection to Previous
+    App->>LLM: Turn 1: [system, user_1]
+    LLM-->>App: assistant_1
+    App->>LLM: Turn 2: [system, user_1, assistant_1, user_2]
+    LLM-->>App: assistant_2
+    App->>LLM: Turn 3: [system, user_1..assistant_2, user_3]
+    LLM-->>App: assistant_3
+```
 
-Previous: the request/response lifecycle. Messages are the actual content structure inside that request.
+If Turn 1 was 200 tokens and each turn adds 300 tokens, by Turn 20 you are paying to re-send ~6,000 tokens *every single message*!
 
-## 11. Connection to Next
+---
 
-Which model you pick, what it costs per token, and how you stream output — the practical choices of integration.
+## Production History Management (Python)
 
-## 12. One-Minute Explanation
+Never let `messages` grow unbounded until it crashes with a context-limit error. Two standard patterns:
+1. **Sliding Window:** Always keep `system` + last `K` turns (fast, zero extra LLM calls).
+2. **Rolling Summary:** Summarize older turns into a compact summary block and keep recent turns verbatim (covered further in Agent Memory).
 
-"Every LLM request carries a messages array with roles: system for app-level rules, user for the end user, assistant for previous replies. The API is stateless — my backend stores the history and re-sends it every call, which is why the model 'seems' to remember. The system prompt differs from a normal prompt: it's written by the developer, fixed at app level, and shapes behavior across all conversations."
+```python
+def trim_chat_history(
+    system_msg: dict,
+    history: list[dict],
+    max_recent_messages: int = 8,
+) -> list[dict]:
+    """Keep the system prompt anchored and retain only the latest N messages."""
+    recent = history[-max_recent_messages:] if len(history) > max_recent_messages else history
+
+    # Safety: never start a trimmed history with an orphan 'tool' message
+    while recent and recent[0]["role"] == "tool":
+        recent = recent[1:]
+
+    return [system_msg, *recent]
+```
+
+---
+
+## Prompt vs System Prompt vs Memory
+
+| Concept | Lifetime | Owned By | Stored Where |
+|---|---|---|---|
+| **System Prompt** | Fixed across requests | Developer | App config / prompt registry |
+| **Conversation History** | One chat session | Backend | Redis / Postgres, trimmed & re-sent |
+| **Long-Term Memory** | Across sessions/weeks | Backend + Vector/KV DB | User profile / semantic memory store |
+
+---
+
+## Common Pitfalls
+
+- **Trimming away the `system` message:** Naive slicing `messages[-10:]` drops `messages[0]` (the system prompt!), breaking persona and security rules mid-chat. Always pin `system` separately.
+- **Orphaned `tool` messages after slicing:** If you slice off an `assistant` tool-call message but leave its corresponding `tool` result message, APIs throw a `400 Bad Request`.
+- **Treating the `system` prompt as unbreakable security:** System prompts guide behavior, they are *not* access control — enforce permissions in backend code.
+
+---
+
+## Hinglish Summary
+
+LLM APIs **stateless** hote hain — server purani baatein yaad nahi rakhta. Chat app mein memory ka illusion tumhara backend banata hai: har nayi call mein `[system, user1, assistant1, user2, ...]` poora array dubara bhej kar. Isliye har turn par input tokens badhte jaate hain! Production mein hamesha history trim karo (sliding window ya summary se), par dhyan rahe `system` prompt kabhi slice na ho aur `tool` message bina apne `assistant` pair ke akela na bache.
+
+---
+
+## Interview Corner
+
+**Q1: If an LLM API is stateless, why does ChatGPT remember what I said 10 messages ago?**
+> The backend stores the chat transcript (in a DB/cache) and sends the conversation history (or a trimmed/summarized version) inside the `messages` array on every new request.
+
+**Q2: What breaks if you naively do `messages = messages[-10:]` in a multi-turn agent?**
+> Two things: you accidentally drop the `system` prompt at index `0`, and you can split an `assistant(tool_call)` / `tool(result)` pair, causing a strict API validation `400` error.
+
+---
+
+[← Previous: LLM API & Lifecycle](./01-llm-api-and-lifecycle.md) | [Next: Cost, Streaming, Async & Caching →](./03-model-cost-streaming-async.md)

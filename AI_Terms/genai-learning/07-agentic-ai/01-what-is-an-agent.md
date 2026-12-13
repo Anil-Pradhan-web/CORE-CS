@@ -1,95 +1,74 @@
-# What is Agentic AI? LLM vs Agent, Agent Components
+[← Previous: Module 06 Cheat Sheet](../06-tool-calling/03-tool-calling-mental-model.md) | [Next: The Agent Loop & ReAct →](./02-agent-loop-and-react.md)
 
-## 1. What is it?
+# What is an Agent? (LLM vs Agent & Core Anatomy)
 
-- **Agentic AI**: systems where an LLM pursues a GOAL by taking multiple steps on its own — deciding which tools to use, observing results, and choosing the next action until the goal is met.
-- **Agent** = LLM + goal + tools + memory + a loop.
+## TL;DR
 
-## 2. Why does it exist?
+An **AI Agent** is an LLM given a **goal, tools, memory, and an autonomous execution loop** with a stop condition. Unlike a one-shot prompt where *your code* dictates every step, an agent dynamically chooses its next action based on what previous tool calls observed.
 
-A normal LLM call answers once and stops. But real tasks are multi-step: "plan my trip" needs dates → flights → hotels → budget → summary. You could hard-code the sequence — but you don't know the steps in advance; they depend on what each step finds. Someone must *decide the next step dynamically*. That decision-maker is the agent.
+> **Analogy:** A **plain LLM call** is asking a GPS for a static route printout; an **Agent** is a driver who checks live traffic after every turn, reroutes around roadblocks, stops for fuel if needed, and keeps driving until reaching the destination (or running out of budget).
 
-## 3. Simple Mental Model
+---
 
-```
-LLM call  = answering ONE question
-Agent     = an employee given a GOAL, tools, and freedom
-            to decide their own next steps
-```
+## Agent Anatomy: The 6 Required Parts
 
-## 4. The Components of an Agent
-
-| Component | Role | Example |
-|---|---|---|
-| Goal | What "done" means | "Book cheapest flight under ₹8k" |
-| LLM | The brain that decides | chooses next action |
-| Tools | Capabilities/actions | search flights, check calendar |
-| Memory | What has happened so far | previous steps, results |
-| Loop | The engine | think → act → observe → repeat |
-| Stop condition | When to end | goal met / max steps / needs human |
-
-## 5. ASCII: An agent at a glance
-
-```
-            +--------------------------+
-            |          AGENT           |
-            |  +--------------------+  |
-  Goal ---->|  |       LLM          |  |
-            |  | (decides next step)|  |
-            |  +----+----------+----+  |
-            |       |          ^       |
-            |   action       result   |
-            |       v          |       |
-            |  +------------------+   |
-            |  |      Tools       |   |
-            |  +------------------+   |
-            |       ^          |       |
-            |       +--observe-+       |
-            |   (memory = full history)|
-            +--------------------------+
-                 stops when goal is met
+```mermaid
+flowchart TD
+    G["1. Goal\n(Clear success criteria)"] --> LOOP
+    subgraph LOOP["Agent Core"]
+        L["2. LLM (Decision Engine)"] -->|"Chooses Action"| T["3. Tools (Capabilities)"]
+        T -->|"Returns Observation"| M["4. Memory / State\n(Messages + Results)"]
+        M --> L
+    end
+    LOOP --> S{"5. Stop Condition\nGoal Met / Max Steps / HITL?"}
+    S -- "No" --> LOOP
+    S -- "Yes" --> OUT["6. Final Answer / Action"]
 ```
 
-## 6. Important Terms
+| Component | Without It, What Breaks? |
+|---|---|
+| **Goal** | Model drifts aimlessly |
+| **LLM** | Just a regular deterministic script |
+| **Tools** | Just a passive chatbot (cannot read live state or act) |
+| **Memory (`state`)** | Repeats the exact same tool call forever |
+| **Loop** | Stops after 1 round-trip |
+| **Stop Condition (`max_steps`)** | Infinite loop burning your API credit card overnight! |
 
-- **Autonomy**: the agent picks its own steps (vs your code picking them).
-- **Trajectory**: the full path of steps the agent took.
-- **Stop condition**: max steps, budget, or explicit "task complete" — agents MUST have one or they loop forever.
+---
 
-## 7. What happens internally?
+## Plain LLM vs Single Tool Call vs Agent
 
-Nothing mystical — it's your code running a loop of LLM calls with tool results appended to the messages. The "intelligence" is the model choosing the next tool call based on the growing history.
+| Dimension | Plain LLM | Single Tool Round-Trip | Agent |
+|---|---|---|---|
+| **Steps** | 1 LLM call | Fixed 2 calls (`LLM -> tool -> LLM`) | Dynamic `N` calls (`LLM <-> tools`) |
+| **Who controls flow?** | Your code | Your code | **The LLM** inside loop boundaries |
+| **Best for** | Summarizing, rewriting, static Q&A | Fetching 1 order or weather | Multi-step research, debugging, booking workflows |
+| **Cost & latency** | Lowest | Low & predictable | `N ×` calls — variable and higher |
 
-## 8. How is it different?
+---
 
-### LLM vs Agent (top interview question!)
+## When NOT to Build an Agent
 
-| | Plain LLM | Agent |
-|---|---|---|
-| Behavior | One response per prompt | Multi-step toward a goal |
-| Control flow | Your code decides steps | LLM decides steps |
-| Tools | Optional, single call | Core, called repeatedly |
-| Memory | Just this request | Across the whole task |
-| Ends when | Response generated | Goal met / limit reached |
+Freshers often wrap *everything* in an agent because it sounds cool. **Rule of thumb:**
+- If you already know the exact steps (`Step 1: classify -> Step 2: RAG -> Step 3: email`), **write a deterministic workflow**, NOT an agent!
+- Only use an agent when the path depends unpredictably on intermediate discoveries (e.g., *"Investigate why our build failed in CI, inspect logs, search docs, and propose a fix"*).
 
-## 9. Common Misunderstandings
+---
 
-- ❌ "Agent = smarter LLM." Same LLM — plus loop, tools, memory, and autonomy.
-- ❌ "Agents are always better." They cost more, run slower, and can go off-track; a single well-prompted call is often enough.
-- ❌ "The agent 'thinks like a human'." It's a loop of next-token predictions over a growing history.
+## Hinglish Summary
 
-## 10. Connection to Previous
+**Agent** koi alag magic model nahi hota — ye sirf **LLM + Goal + Tools + Memory + Loop + Stop Condition** ka combination hai. Normal LLM call ek baar jawab dekar ruk jata hai; agent tab tak loop mein chalta rehta hai (socho → tool chalao → result dekho → agla step chuno) jab tak goal poora na ho ya `max_steps` limit na hit ho jaye. Golden rule: agar task ke steps pehle se fix hain, toh simple workflow banao — agent tabhi use karo jab steps runtime par depend karte hon.
 
-Tool calling gave the LLM hands. Agentic AI adds the loop and autonomy that turn hands into a worker.
+---
 
-## 11. Connection to Next
+## Interview Corner
 
-The loop is the heart of an agent — next file dissects it, including the famous ReAct pattern.
+**Q1: What is the architectural difference between Tool Calling and an Agent?**
+> **Tool Calling** is a single capability: the LLM outputs a function request and your code runs it (typically one round-trip). An **Agent** wraps tool calling inside a **model-controlled loop**, feeding each tool observation back into state so the LLM chooses subsequent actions until a stop condition is reached.
 
-## 12. One-Minute Explanation
+**Q2: Why is `max_steps` (and a token/cost budget) mandatory on every agent loop?**
+> Because LLMs can get stuck repeating failed tool calls or chasing ambiguous goals. Without hard loop and budget caps, a single buggy request can spin indefinitely and drain API quotas.
 
-"An agent is an LLM with a goal, tools, memory, and a loop: it decides its own next action, executes it via tools, observes the result, and repeats until the goal is met or a limit is hit. The difference from a plain LLM call is autonomy — the model, not my code, chooses the steps. Internally it's just repeated LLM calls with growing history. And more autonomy means more cost, latency, and risk, so agents need stop conditions and are not always the right choice."
+---
 
-## Hinglish Explanation
-
-Agent matlab LLM + goal + tools + memory + loop. Normal LLM call ek jawab deta hai aur ruk jata hai, par agent khud decide karta hai agla step kya hoga, tool chalata hai, result dekhta hai, aur phir agla step — jab tak goal complete na ho. Simple words mein: LLM ek employee hai jisko kaam diya hai, sirf ek baat karne ke liye nahi, poora kaam khatam karne ke liye.
+[← Previous: Module 06 Cheat Sheet](../06-tool-calling/03-tool-calling-mental-model.md) | [Next: The Agent Loop & ReAct →](./02-agent-loop-and-react.md)

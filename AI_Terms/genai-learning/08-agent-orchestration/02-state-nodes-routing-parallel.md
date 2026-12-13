@@ -1,97 +1,116 @@
+[← Previous: Workflow vs Agent](./01-why-orchestration-workflow-vs-agent.md) | [Next: Retries, Error Paths & HITL →](./03-retries-error-paths-hitl.md)
+
 # State, Nodes, Routing & Sequential vs Parallel Execution
 
-## 1. What is it?
+## TL;DR
 
-The four building blocks of any orchestrated flow:
-- **State**: the shared data carried through the workflow (question, intermediate results, decisions, errors).
-- **Nodes**: individual steps (functions) that read state, do work, and return updated state.
-- **Routing**: deciding which node runs next (fixed or conditional).
-- **Sequential vs parallel**: steps one-after-another vs several at once.
+Every orchestrated AI system is built on four primitives: **State** (shared typed data flowing through one run), **Nodes** (functions reading state and returning partial updates), **Routing** (code choosing the next node), and **Sequential vs Parallel** execution (**fan-out** independent steps concurrently with `asyncio.gather`, then **fan-in** merge results).
 
-## 2. Why does it exist?
+> **Analogy:** **State** is a shared patient clipboard moving through a clinic; **Nodes** are specialist stations writing notes onto their section of the clipboard; **Routing** is triage sending urgent cases to ER; **Parallelism** runs blood work and X-rays at the same time before the doctor merges both reports.
 
-Steps must share data ("classification result" needed by "drafting step") and the flow must adapt ("if urgent → human approval branch"). Without explicit state and routing, steps lose each other's context.
+---
 
-## 3. Simple Mental Model
+## Sequential vs Parallel (Fan-Out / Fan-In)
 
-A factory conveyor belt: the product (state) moves along, each station (node) adds its part, and junction points (routing) send it down different lines.
-
-## 4. How it Works
-
-```
-STATE = {
-  question:      "...",
-  category:      "billing",       <- set by node 1
-  retrieved_docs: [...],          <- set by node 2
-  draft:         "...",           <- set by node 3
-  errors:        [],              <- appended by any node
-  approved:      null             <- set by human node
-}
-
-NODE  = read state -> do work -> return state updates
-ROUTE = if state.urgent -> approval_node else -> send_node
+```mermaid
+flowchart LR
+    R["Retrieve Docs"] --> S["Summarize Docs"]
+    R --> P["Check Compliance Policy"]
+    R --> T["Detect User Sentiment"]
+    S --> M["Merge State (Fan-In)"]
+    P --> M
+    T --> M
+    M --> D["Draft Final Response"]
 ```
 
-## 5. ASCII: Sequential vs Parallel
+- **Run sequentially** when Step B needs Step A's output (e.g., `retrieve` → `draft`).
+- **Run in parallel (`fan-out / fan-in`)** when branches depend only on earlier state and are independent — slashing total wall-clock latency from `t1 + t2 + t3` down to `max(t1, t2, t3)`.
 
+---
+
+## Real Python Example: Plain Async Orchestration
+
+Notice how clean state, nodes, routing, and `asyncio.gather` look in plain Python (these exact concepts become `StateGraph` in Module 09!):
+
+```python
+import asyncio
+from dataclasses import dataclass, field
+
+@dataclass
+class TicketState:
+    ticket_text: str
+    category: str = ""
+    urgent: bool = False
+    summary: str = ""
+    policy_notes: str = ""
+    errors: list[str] = field(default_factory=list)
+
+async def classify_node(state: TicketState) -> None:
+    # Node reads state & updates only its fields
+    state.category = "billing"
+    state.urgent = "double charged" in state.ticket_text.lower()
+
+async def summarize_node(state: TicketState) -> str:
+    await asyncio.sleep(0.2)  # simulated async LLM call
+    return "Customer reports duplicate card charge."
+
+async def check_policy_node(state: TicketState) -> str:
+    await asyncio.sleep(0.2)  # simulated async RAG lookup
+    return "Duplicate charges qualify for automatic reversal within 24h."
+
+async def run_workflow(ticket_text: str) -> TicketState:
+    state = TicketState(ticket_text=ticket_text)
+    await classify_node(state)
+
+    # Fan-out independent LLM/RAG nodes concurrently, then fan-in merge
+    summary, policy = await asyncio.gather(
+        summarize_node(state),
+        check_policy_node(state),
+    )
+    state.summary = summary
+    state.policy_notes = policy
+
+    # Conditional routing in deterministic Python
+    if state.urgent:
+        print("Route -> Priority Queue / HITL")
+    else:
+        print("Route -> Standard Draft")
+    return state
 ```
-SEQUENTIAL (steps depend on each other):
-  classify -> retrieve -> draft -> send
 
-PARALLEL (independent steps):
-              +--> summarize docs -->+
-  retrieve -->+                      +--> merge --> final
-              +--> check policy ----+
+---
 
-PARALLEL = faster (steps run together)
-MERGE    = combine all branch results into one state
-```
+## State vs Memory vs Context (Top Interview Confusion)
 
-**When to parallelize:** steps that don't need each other's output (e.g., summarize 3 documents at once). **When to sequence:** each step needs the previous one's result.
+| Concept | Scope | Lifespan | Example |
+|---|---|---|---|
+| **State** | One workflow execution | Single run (or persisted checkpoint) | `{"ticket": ..., "draft": ..., "retries": 1}` |
+| **Context** | One LLM API call | Single HTTP request | `messages[]` inside the token window |
+| **Memory** | Across runs / sessions | Days / months | User preferences in Postgres / Vector DB |
 
-## 6. Important Terms
+---
 
-- **State update**: a node returns only its changes; the orchestrator merges them.
-- **Merge/fan-in**: joining parallel results back into one state.
-- **Fan-out**: splitting into parallel branches.
-- **Conditional routing**: choosing the next node at runtime based on state.
-- **Deterministic routing**: your code decides (vs agent choosing its own path).
+## Common Pitfalls
 
-## 7. What happens internally?
+- **Assuming parallel nodes see each other's updates mid-step:** Parallel branches execute on the *same* pre-step snapshot and merge afterward — if two branches write to the same field without an append/merge rule, one silently overwrites the other!
+- **Making every node an LLM call:** Pure Python nodes (regex checks, SQL queries, math, cost calculations) are instant, free, and 100% deterministic.
 
-The orchestrator holds the state object; each node is a function call; routing is if/else or a mapping from conditions to next nodes. Parallel steps run concurrently (async) and results merge when all complete.
+---
 
-## 8. How is it different?
+## Hinglish Summary
 
-| | State | Memory |
-|---|---|---|
-| Scope | Within ONE workflow run | Across steps/sessions |
-| Shape | Structured object (you define) | Messages / stored facts |
-| Owner | Orchestrator | App / vector store |
+Orchestration ke 4 building blocks hain: **State** (ek run ka shared data object), **Nodes** (functions jo state padh kar apne fields update karti hain), **Routing** (conditional `if/else` jo decide karta hai agla node kaunsa chale), aur **Parallel execution** (`asyncio.gather` se independent steps ek saath chalana = **fan-out** aur results jodna = **fan-in**). Interview confusion clear rakho: **State** ek run ka data hai, **Context** ek single API call ka token window, aur **Memory** sessions ke across saved knowledge.
 
-| Sequential | Parallel |
-|---|---|
-| Step N needs step N-1 | Steps independent |
-| Simple, predictable | Faster, needs merging |
+---
 
-## 9. Common Misunderstandings
+## Interview Corner
 
-- ❌ "State and memory are the same." State = this run's shared data; memory = broader retention (state vs memory vs context confusion is a classic interview trap).
-- ❌ "Parallel always better." Parallel adds merge complexity; use only for genuinely independent steps.
-- ❌ "Nodes must be LLM calls." A node can be plain code, a DB query, or a human approval.
+**Q1: Explain the difference between State, Context, and Memory in an AI system.**
+> **Context** is the prompt payload sent inside one LLM API call. **State** is the typed data structure flowing across multiple nodes of one workflow run. **Memory** persists information across separate sessions/conversations (stored in a database or vector store).
 
-## 10. Connection to Previous
+**Q2: When does parallelizing nodes hurt rather than help?**
+> When steps have data dependencies, when parallel branches race-overwrite the same state field without merge/reducer logic, or when fanning out 20 concurrent calls triggers provider HTTP `429` rate limits.
 
-Previous: why orchestration exists. This file: its actual mechanics — state, nodes, routing, sequencing.
+---
 
-## 11. Connection to Next
-
-Flows also fail — next: retries, error paths, and human-in-the-loop.
-
-## 12. One-Minute Explanation
-
-"An orchestrated workflow has three core concepts: state — the shared data object that flows through the system; nodes — steps that read state and return updates; and routing — the logic choosing the next node, fixed or conditional. Independent steps run in parallel (fan-out) and their results merge (fan-in); dependent steps stay sequential. State is within-run shared data, distinct from memory, which persists across runs. These concepts are framework-independent — which is exactly why LangGraph can map onto them later."
-
-## Hinglish Explanation
-
-State = workflow ke andar sab steps ka shared data (ek object jo aage badhta hai). Node = ek step (function) jo state padhta hai, kaam karta hai, aur update return karta hai. Routing = decide karna agla node kaunsa chale — if/else se. Jo steps independent hain unhe parallel chalao (fan-out) aur results merge karo (fan-in); dependent steps sequentially chalao. State ≠ memory: state sirf is run ka data, memory sessions ke across hoti hai.
+[← Previous: Workflow vs Agent](./01-why-orchestration-workflow-vs-agent.md) | [Next: Retries, Error Paths & HITL →](./03-retries-error-paths-hitl.md)

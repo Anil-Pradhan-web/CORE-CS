@@ -1,98 +1,104 @@
-# Multi-Agent Patterns: Orchestrator, Supervisor, Handoff, Sequential & Parallel
+[← Previous: Why Multiple Agents](./01-why-multiple-agents-roles.md) | [Next: Shared State, Failures & Decision Guide →](./03-shared-state-failure-when-to-use.md)
 
-## 1. What is it?
+# Multi-Agent Coordination Patterns: Orchestrator, Supervisor & Handoff
 
-The standard coordination patterns:
-- **Orchestrator pattern**: a coordinator (code or LLM) plans, delegates, and collects results.
-- **Supervisor pattern**: an LLM-driven boss that READS the state and ROUTES to specialist agents in a loop.
-- **Handoff pattern**: an agent that finishes its part PASSES CONTROL directly to the next agent (peer-to-peer).
-- **Sequential / parallel multi-agent**: specialists in a chain vs working simultaneously.
+## TL;DR
 
-## 2. Why does it exist?
+There are three primary ways agents coordinate:
+1. **Code Orchestrator:** Your deterministic Python code runs specialists sequentially or in parallel (highest reliability).
+2. **Supervisor Pattern:** A central LLM **Supervisor** inspects state and routes tasks to specialist agents in a loop until returning `FINISH`.
+3. **Handoff (Swarm) Pattern:** A specialist directly transfers control (plus context) to a peer agent (`Command(goto="billing_agent")`) without returning to a central boss every time.
 
-Coordination is the hard part of multi-agent systems. These patterns are the reusable answers to: who decides which agent runs next, and how do results move between them?
+> **Analogy:** **Orchestrator** = automated factory conveyor belt; **Supervisor** = a triage receptionist calling specialists one by one and reviewing results; **Handoff** = customer support transferring your call directly to Billing when they realize it's a billing issue.
 
-## 3. Simple Mental Model
+---
 
-- Orchestrator = project manager with a plan.
-- Supervisor = receptionist routing customers: "billing? go to agent B."
-- Handoff = colleagues passing a file directly to the right teammate.
+## Coordination Patterns Compared Visually
 
-## 4. How Each Works
+```mermaid
+flowchart LR
+    subgraph SUP["Supervisor (Hub & Spoke)"]
+        S["Supervisor LLM"] <--> A1["Researcher"]
+        S <--> A2["Coder"]
+        S -->|"FINISH"| F1["Final Answer"]
+    end
 
-**Supervisor (LLM decides routing):**
-```
-loop: supervisor reads state -> picks next agent
-      agent works -> result into state -> supervisor again
-      until supervisor says FINISH
-```
-
-**Handoff (agent decides):**
-```
-Agent A: "this is a billing issue" -> HANDOFF to Agent B
-Agent B: works, answers, maybe hands off again
+    subgraph HND["Handoff (Peer-to-Peer)"]
+        T["Triage Agent"] -->|"handoff"| B["Billing Agent"]
+        B -->|"handoff"| TECH["Tech Support"]
+    end
 ```
 
-**Sequential:** A -> B -> C (each refines previous output)
-**Parallel:** A, B, C simultaneously -> merge (faster, independent views)
-
-## 5. ASCII Diagrams
-
-```
-SUPERVISOR:                 HANDOFF:
-      +------------+              +-----+  handoff  +-----+
-      | SUPERVISOR |<----loop     |  A  |---------> |  B  |
-      +-----+------+              +-----+           +--+--+
-     routing |                        <--------------+
-   +----+----+----+              (agents pass control
-   v    v         v               directly to each other)
-  A    B         C
-
-SEQUENTIAL:  A -> B -> C -> result
-PARALLEL:    A -+
-             B  +--> merge -> result
-             C -+
-```
-
-## 6. Important Terms
-
-- **Router/supervisor prompt**: the supervisor's instructions describing each specialist and when to use them.
-- **Handoff message**: control + context passed from one agent to the next.
-- **Shared state**: the common data object all agents read/write (LangGraph state).
-- **FINISH node**: the supervisor's explicit "task complete" signal.
-
-## 7. What happens internally?
-
-Supervisor patterns map naturally onto LangGraph: the supervisor is a node with conditional edges to each specialist; specialists write to shared state; a FINISH conditional edge ends the loop. Handoffs are conditional edges chosen by the specialist itself.
-
-## 8. How is it different?
-
-| | Supervisor | Handoff | Orchestrator (code) |
+| Pattern | Who Routes? | Predictability | Best For |
 |---|---|---|---|
-| Who routes | LLM in a loop | Current agent | Your code |
-| Predictability | Medium | Low-medium | High |
-| Flexibility | High | High | Fixed plan |
-| Debugging | Trace the loop | Trace the chain | Read the code |
+| **Orchestrator (Code)** | Your Python / DAG code | **Highest** | Known pipelines (e.g., Draft → Fact-check → Format) |
+| **Supervisor** | Central LLM router | Medium | Open-ended tasks needing dynamic delegation & synthesis |
+| **Handoff** | Active specialist agent | Lower-Medium | Multi-department customer support where the active specialist talks directly to the user |
+| **Parallel Panel + Merge** | Code fan-out/fan-in | High | Multi-perspective reviews (Security + Perf + Style reviewers running simultaneously) |
 
-| Sequential | Parallel |
-|---|---|
-| Each builds on previous | Independent work |
-| Slower, ordered | Faster, needs merge |
+---
 
-## 9. Common Misunderstandings
+## Real Python Example: LangGraph Supervisor & Handoff via `Command`
 
-- ❌ "Supervisor and handoff are totally different systems." Both are routing — supervisor routes from the center, handoff routes peer-to-peer.
-- ❌ "Parallel agents share live edits." They work from a snapshot and merge at fan-in (same as LangGraph branches).
-- ❌ "The supervisor is smarter." It's a focused LLM call doing one job: choosing the next agent.
+LangGraph's `Command(goto=..., update=...)` lets a node return **both** a state update and the next destination cleanly:
 
-## 10. Connection to Previous
+```python
+from typing import Literal, TypedDict
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command
 
-Previous: why multiple agents and roles. This file: the concrete coordination patterns that make a team work.
+class TeamState(TypedDict):
+    task: str
+    research_notes: str
+    draft: str
+    next_agent: str
 
-## 11. Connection to Next
+# --- SUPERVISOR PATTERN ---
+def supervisor_node(state: TeamState) -> Command[Literal["researcher", "writer", "__end__"]]:
+    # In real apps, an LLM with structured output chooses next_agent
+    if not state.get("research_notes"):
+        return Command(goto="researcher")
+    if not state.get("draft"):
+        return Command(goto="writer")
+    return Command(goto=END)
 
-Coordination has a dark side: communication failures and agent failures — next file.
+def researcher_node(state: TeamState) -> Command[Literal["supervisor"]]:
+    notes = f"Verified facts for: {state['task']}"
+    return Command(update={"research_notes": notes}, goto="supervisor")
 
-## 12. One-Minute Explanation
+def writer_node(state: TeamState) -> Command[Literal["supervisor"]]:
+    draft = f"Article based on [{state['research_notes']}]"
+    return Command(update={"draft": draft}, goto="supervisor")
 
-"The three coordination patterns: an orchestrator — usually my code — plans and delegates; a supervisor — an LLM node in a loop — reads shared state and routes to specialists until it emits FINISH; and handoff — where an agent passes control directly to a peer, like transferring a call. Sequential chains refine one another's output; parallel agents work independently and merge at fan-in. All of these map directly to LangGraph nodes and conditional edges: the supervisor is just a node with conditional edges to every specialist."
+# --- HANDOFF PATTERN (Direct Peer Transfer) ---
+def triage_handoff_node(state: TeamState) -> Command[Literal["billing_agent", "tech_agent"]]:
+    target = "billing_agent" if "refund" in state["task"].lower() else "tech_agent"
+    return Command(goto=target)
+```
+
+---
+
+## Common Pitfalls
+
+- **Letting Supervisor + Specialists ping-pong forever (`A -> Supervisor -> A -> Supervisor`):** Always enforce a `max_turns` / `recursion_limit` and track completed subtasks in state!
+- **Giving every specialist identical descriptions in the Supervisor prompt:** If two agents have blurry overlap, the Supervisor routes randomly between them. Keep boundaries crisp.
+
+---
+
+## Hinglish Summary
+
+Multi-agent coordination ke 3 main patterns hain: **1) Code Orchestrator** (sabse reliable — tumhara code decide karta hai kaunsa agent kab chalega), **2) Supervisor** (ek central LLM state padh kar specialist agents ko baari-baari kaam deta hai aur end mein `FINISH` bolta hai), aur **3) Handoff** (active agent khud seedha doosre peer agent ko control pass karta hai, jaise customer support call transfer). LangGraph mein `Command(goto=...)` se Supervisor aur Handoff dono cleanly implement ho jaate hain!
+
+---
+
+## Interview Corner
+
+**Q1: Compare the Supervisor pattern vs the Handoff pattern.**
+> In the **Supervisor** pattern, a central coordinator routes to specialists and always regains control after each specialist finishes to decide the next step or synthesize the final answer. In the **Handoff** pattern, specialists transfer control directly peer-to-peer (and can talk directly to the user), eliminating the extra supervisor hop on every turn.
+
+**Q2: Why do many production teams prefer a deterministic Code Orchestrator over an LLM Supervisor?**
+> Whenever you already know the sequence (e.g., Research → Draft → Review), hardcoding transitions in Python/LangGraph removes an entire LLM routing call per step, cutting cost, latency, and routing errors.
+
+---
+
+[← Previous: Why Multiple Agents](./01-why-multiple-agents-roles.md) | [Next: Shared State, Failures & Decision Guide →](./03-shared-state-failure-when-to-use.md)

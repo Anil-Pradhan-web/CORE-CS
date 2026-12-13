@@ -1,109 +1,109 @@
-# Goals, State, Actions, Observations & the Agent Loop (ReAct)
+[← Previous: What is an Agent?](./01-what-is-an-agent.md) | [Next: Memory, Planning & Limits →](./03-memory-planning-limitations.md)
 
-## 1. What is it?
+# The Agent Loop & ReAct Pattern
 
-The engine of every agent:
-- **Goal**: what success looks like.
-- **State**: everything known so far (messages, results, facts).
-- **Action**: one step the agent takes (call a tool).
-- **Observation**: the result of that action, fed back into state.
-- **Agent loop**: think → act → observe → repeat.
-- **ReAct**: the classic pattern — **Rea**son + **Act**, interleaved.
+## TL;DR
 
-## 2. Why does it exist?
+**ReAct (Reason + Act)** is the foundational agent loop: **Think** about the goal and current state → **Act** by calling a tool → **Observe** the tool output appended to state → repeat until the model emits a final answer or hits `max_steps`.
 
-One-shot LLM calls can't handle tasks whose next step depends on the previous step's outcome. The loop makes the agent *react to reality*: it plans a little, acts, sees what happened, and re-plans.
+> **Analogy:** Cooking *without* tasting is a one-shot LLM call; cooking *with* tasting (cook → taste → add salt → taste again → serve) is the **ReAct** loop.
 
-## 3. Simple Mental Model
+---
 
-Cooking without tasting: you follow the recipe blind (plain LLM call). Cooking with tasting: you taste (observe), then adjust salt (next action). The loop is taste-and-adjust, repeated.
+## How ReAct Works Visually
 
-## 4. How the Loop Works
-
-```
-LOOP:
-  1. THINK    (reason about goal + state -> pick next action)
-  2. ACT      (execute that action via a tool)
-  3. OBSERVE  (append the result to state)
-  4. repeat until: goal met | max steps | needs human
+```mermaid
+flowchart TD
+    S["Start: Goal + Messages"] --> LLM["1. THINK\nLLM inspects messages + observations"]
+    LLM --> D{"2. Tool call\nrequested?"}
+    D -- "No (Final Answer)" --> END["Return Answer"]
+    D -- "Yes" --> B{"max_steps\nreached?"}
+    B -- "Yes" --> STOP["Stop Safely + Partial Summary"]
+    B -- "No" --> ACT["3. ACT\nValidate & Execute Tool"]
+    ACT --> OBS["4. OBSERVE\nAppend tool output to messages"]
+    OBS --> LLM
 ```
 
-**ReAct trace example** (goal: "cheapest flight Delhi→Goa on Friday"):
+---
 
+## Real Python Example: Minimal Production-Safe ReAct Loop
+
+Notice how clean a real ReAct loop is without needing any framework — just a `for` loop capped at `max_steps`!
+
+```python
+import json
+from openai import OpenAI
+
+client = OpenAI()
+
+def run_agent(user_goal: str, tools: list[dict], tool_registry: dict, max_steps: int = 8) -> str:
+    messages = [
+        {"role": "system", "content": "Solve the user's goal using tools. Stop once verified."},
+        {"role": "user", "content": user_goal},
+    ]
+
+    for step in range(1, max_steps + 1):
+        resp = client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=messages,
+            tools=tools,
+            temperature=0.0,
+        )
+        msg = resp.choices[0].message
+        messages.append(msg)
+
+        # No tool calls -> the agent decided it is done!
+        if not msg.tool_calls:
+            return msg.content or ""
+
+        # Execute each requested tool and append observations
+        for call in msg.tool_calls:
+            fn = tool_registry.get(call.function.name)
+            try:
+                args = json.loads(call.function.arguments)
+                output = fn(**args) if fn else {"error": f"Unknown tool: {call.function.name}"}
+            except Exception as exc:
+                output = {"error": str(exc)}
+
+            messages.append({
+                "role": "tool",
+                "tool_call_id": call.id,
+                "content": json.dumps(output),
+            })
+
+    return "Stopped: reached maximum step limit before completing the task."
 ```
-Thought: I need flight options.           <- Reason
-Action:  search_flights(Delhi, Goa, Fri)  <- Act
-Observation: 5 flights found, min ₹6,200  <- Observe
-Thought: Under ₹8k. Check baggage rules.
-Action:  get_flight_details(flight_3)
-Observation: includes 15kg cabin bag
-Thought: Fits the budget and constraints. Task done.
-Answer: Book flight_3 at ₹6,200 ...
-```
 
-## 5. ASCII: The loop diagram
+---
 
-```
-        +---------------------+
-        |        Goal         |
-        +----------+----------+
-                   v
-        +---------------------+
-   +--->|  THINK (reason)     |
-   |    +----------+----------+
-   |               v
-   |    +---------------------+
-   |    |  ACT (use tool)     |
-   |    +----------+----------+
-   |               v
-   |    +---------------------+
-   +----+  OBSERVE (result)    |
-        +----------+----------+
-                   |
-        goal met? / max steps?
-                   |
-                   v
-               Final answer
-```
+## Why Native Tool Calling Replaced Raw Text ReAct Prompts
 
-## 6. Important Terms
+In older 2023 tutorials, ReAct prompted models to print literal text strings like `Thought: ... Action: search[...] Observation: ...` and parsed them with fragile regex. Modern LLMs natively support **structured tool calls** (often paired with **parallel tool calling** or hidden reasoning tokens), eliminating regex parsing bugs while keeping the exact same **Reason → Act → Observe** cycle!
 
-- **State**: the growing record — messages + tool results. In practice: the messages list.
-- **Observation**: tool result text appended as a message.
-- **ReAct**: a prompting/loop pattern from research, now standard in agent frameworks.
-- **Max steps**: hard safety limit (e.g., 15) so agents can't loop forever.
-- **Termination condition**: how the agent signals "done".
+---
 
-## 7. What happens internally?
+## Common Pitfalls
 
-Every loop iteration = one LLM API call where messages contain everything so far. Tools execute between calls. Memory = that messages list (state).
+- **Letting the loop run `while True:`:** Always use a bounded `for step in range(max_steps):` loop AND track cumulative tokens/dollars spent.
+- **Blindly returning massive tool outputs (e.g., a 50KB webpage):** Truncate or summarize huge tool results before appending them to `messages`, or one tool call will blow out your context window!
+- **Not logging the trajectory:** When an agent takes 6 steps and gives a wrong answer, you need step-by-step logs (`step 1 -> tool -> observation`) to see where it went off-track.
 
-## 8. How is it different?
+---
 
-| | Chain (prompt chaining) | Agent loop |
-|---|---|---|
-| Steps | Fixed in advance | Decided at runtime |
-| Branching | You coded it | Model chooses |
-| Adapts to results | No | Yes |
+## Hinglish Summary
 
-## 9. Common Misunderstandings
+**ReAct (Reason + Act)** har agent ka core engine hai: **Think** (LLM state dekh kar agla step sochta hai) → **Act** (tool call karta hai) → **Observe** (tool ka result `messages` mein append hota hai) → aur repeat jab tak answer na mil jaye. Code mein ye sirf ek simple `for step in range(max_steps)` loop hai — bas 3 rules yaad rakho: `while True` kabhi mat lagao (`max_steps` zaroori hai), bade tool outputs ko truncate karo taaki context na bhare, aur har step ka log rakho.
 
-- ❌ "ReAct is a product/library." It's a pattern: reason-act-observe, repeatable with plain API calls.
-- ❌ "The agent remembers everything forever." Only what's in state/context; old steps may need summarizing.
-- ❌ "Loops are free." Each iteration is a billed LLM call — cost multiplies.
+---
 
-## 10. Connection to Previous
+## Interview Corner
 
-Previous: what an agent IS (components). This file: how it RUNS — the loop that gives it autonomy.
+**Q1: What happens internally during each iteration of a ReAct loop?**
+> Each iteration makes one stateless LLM API call containing the entire accumulated `messages` history (goal + prior tool calls + prior tool observations). The LLM either emits a new `tool_call` (continuing the loop) or emits text without `tool_calls` (terminating the loop).
 
-## 11. Connection to Next
+**Q2: How can a single tool call break an agent loop even if `max_steps` is set?**
+> If a tool returns an unfiltered 100KB API dump or HTML page, appending it to `messages` immediately triggers a **context window overflow** error on the next iteration (or spikes input token costs dramatically). Always cap/summarize tool return payloads.
 
-The loop is powered by state — but what is memory exactly, and how does the agent plan? Next file.
+---
 
-## 12. One-Minute Explanation
-
-"An agent runs a loop: reason about the goal and current state, take one action via a tool, observe the result, and repeat until done or a max-steps limit is hit. ReAct is that pattern formalized — reasoning and acting interleaved, like a trace of thoughts, tool calls, and observations. Each iteration is a real LLM call with the full history in context, so cost and latency grow with steps, which is why max-steps limits and termination conditions are mandatory."
-
-## Hinglish Explanation
-
-Agent loop = socho → karo → dekho → repeat. ReAct isi ka formal naam hai: Reason (sochna) + Act (karna) + Observation (result dekhna). Har step ke baad agent result dekh kar agla step khud decide karta hai — jaise khana banate waqt taste karke namak adjust karna. Yaad rakho: har loop iteration ek paid LLM call hai, isliye max-steps limit lagana zaroori hai.
+[← Previous: What is an Agent?](./01-what-is-an-agent.md) | [Next: Memory, Planning & Limits →](./03-memory-planning-limitations.md)

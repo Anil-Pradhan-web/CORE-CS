@@ -1,112 +1,110 @@
-# Retries, Exponential Backoff & Circuit Breaker
+[← Previous: Why LLM Systems Fail](./01-why-llm-systems-fail.md) | [Next: Failover, Fallback & Validation →](./03-failover-fallback-validation.md)
 
-## 1. What is it?
+# Retries, Exponential Backoff (+ Jitter) & Circuit Breakers
 
-- **Retry**: automatically trying a failed (transient) call again.
-- **Exponential backoff**: doubling the wait between retries (1s → 2s → 4s...) so you don't hammer a struggling provider.
-- **Circuit breaker**: after repeated failures, STOP calling that provider for a cool-down period — fail fast, let it recover.
+## TL;DR
 
-## 2. Why does it exist?
+Surviving single-provider hiccups requires two complementary patterns:
+1. **Retry with Exponential Backoff + Jitter:** Space transient retries (`1s → 2s → 4s` + random delay) so recovering servers aren't slammed simultaneously (**thundering herd**).
+2. **Circuit Breaker:** Provider-wide safety switch (`CLOSED → OPEN → HALF-OPEN`) that **fails fast** during outages instead of wasting `30s × 3` retries per user while the vendor is completely down.
 
-Transient failures often resolve in moments — a retry succeeds. But naive instant retries hammer an overloaded provider and make things worse (and can extend your rate-limit punishment). The circuit breaker stops you from repeatedly hitting a dead service and wasting latency on every doomed call.
+> **Analogy:** **Retry + Backoff** is knocking gently with longer pauses (`1s, 2s, 4s`); **Jitter** ensures 500 users don't all knock at the exact same millisecond; **Circuit Breaker** puts a *"Closed for 30s"* sign on the door after 5 straight unanswered knocks so new customers don't stand waiting outside.
 
-## 3. Simple Mental Model
+---
 
-```
-Retry            = knocking again
-Backoff          = waiting longer between knocks
-Circuit breaker  = the door's sign: "CLOSED - come back later"
-```
+## Circuit Breaker State Machine
 
-## 4. How it Works
-
-**Retry + backoff:**
-```
-attempt 1 -> fail -> wait 1s
-attempt 2 -> fail -> wait 2s
-attempt 3 -> fail -> wait 4s
-attempt 4 -> fail -> GIVE UP -> failover/fallback
-(+ jitter: small random extra delay so many clients
-  don't retry at the same instant)
+```mermaid
+stateDiagram-v2
+    [*] --> CLOSED
+    CLOSED --> OPEN: "Failures >= threshold (e.g., 5 in a row)"
+    OPEN --> HALF_OPEN: "Cooldown elapsed (e.g., 30s)"
+    HALF_OPEN --> CLOSED: "Test probe succeeds"
+    HALF_OPEN --> OPEN: "Test probe fails"
 ```
 
-**Circuit breaker states:**
-```
-CLOSED      -> calls pass through normally
-   | (failures >= threshold, e.g. 5 in a row)
-   v
-OPEN        -> calls fail INSTANTLY (no attempt)
-   | (after cool-down, e.g. 30s)
-   v
-HALF-OPEN   -> one test call allowed
-   | success            | fail
-   v                    v
-CLOSED              back to OPEN
-```
+### Retry vs Circuit Breaker (How They Work Together)
 
-## 5. ASCII: Request journey with all three
-
-```
-Request
-  |
-  v
-[Circuit: OPEN?] --yes--> fail fast -> failover
-  |no
-  v
-Attempt 1 --fail--> backoff 1s --> Attempt 2 --fail--> backoff 2s
-                                        |
-                                    attempts exhausted
-                                        |
-                                        v
-                          failover / fallback / error
-```
-
-## 6. Important Terms
-
-- **Jitter**: random extra delay in backoff (prevents synchronized retry storms).
-- **Failure threshold**: how many failures trip the breaker.
-- **Cool-down / recovery time**: how long the breaker stays open.
-- **Half-open probe**: the single test call when recovering.
-
-### Retry vs Circuit Breaker (confusion!)
-
-| | Retry | Circuit breaker |
-|---|---|---|
-| Scope | One call | Whole provider/dependency |
-| Question | "Did this call fail?" | "Is this service healthy at all?" |
-| Prevents | Single missed request | Stampeding a dead service |
-
-Retry and breaker work TOGETHER: retries handle single hiccups; the breaker stops retry storms when a provider is truly down.
-
-## 7. What happens internally?
-
-Your client wraps each call: breaker checks state → attempt → classify the error (transient vs permanent) → on transient, schedule a backoff retry; count failures; trip or reset the breaker.
-
-## 8. How is it different?
-
-| | Retry | Failover | Fallback |
+| Pattern | Scope | Question It Answers | Prevents |
 |---|---|---|---|
-| Action | Same provider again | Different provider | Non-LLM plan (cache/template) |
-| Trigger | Transient error | Persistent failure | Everything failed |
+| **Retry + Backoff + Jitter** | Single request | *"Was this just a brief network/429 blip?"* | Failed UX on momentary hiccups |
+| **Circuit Breaker** | Whole provider | *"Is OpenAI/Groq down right now?"* | Hanging 1,000 user threads waiting on doomed timeouts |
 
-## 9. Common Misunderstandings
+---
 
-- ❌ "Retry everything." Only transient errors (429, 429, timeout, 5xx); never 400/401.
-- ❌ "Immediate retries are fine." Without backoff you amplify the outage.
-- ❌ "Circuit breaker = giving up." It recovers automatically via half-open probing.
+## Real Python Example: Exponential Backoff with Jitter + Minimal Circuit Breaker
 
-## 10. Connection to Previous
+```python
+import random
+import time
+from typing import Callable, TypeVar
 
-Previous: the failure landscape (timeouts, rate limits). This file: the first two tools to survive it.
+T = TypeVar("T")
 
-## 11. Connection to Next
+def retry_with_backoff(fn: Callable[[], T], max_attempts: int = 3, base_delay: float = 1.0) -> T:
+    """Retry transient failures with exponential backoff + full jitter."""
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return fn()
+        except TransientLLMError as exc:
+            if attempt == max_attempts:
+                raise
+            # Exponential delay (1s, 2s, 4s...) + random jitter to prevent retry storms
+            delay = min(16.0, base_delay * (2 ** (attempt - 1))) + random.uniform(0, 0.5)
+            time.sleep(delay)
 
-When retries aren't enough — the provider is DOWN — you need another provider: **failover**.
+class SimpleCircuitBreaker:
+    def __init__(self, failure_threshold: int = 5, recovery_seconds: float = 30.0):
+        self.failure_threshold = failure_threshold
+        self.recovery_seconds = recovery_seconds
+        self.failures = 0
+        self.opened_at: float | None = None
 
-## 12. One-Minute Explanation
+    def allow_request(self) -> bool:
+        if self.opened_at is None:
+            return True  # CLOSED
+        if (time.monotonic() - self.opened_at) >= self.recovery_seconds:
+            return True  # HALF-OPEN: allow probe!
+        return False     # OPEN: fail fast -> trigger failover immediately
 
-"Resilience starts with retrying transient errors — timeouts, 429s, 5xx — never permanent ones like 400 or 401. Retries use exponential backoff with jitter: wait 1s, 2s, 4s — so you don't stampede a struggling provider. The circuit breaker sits above retries: after a threshold of failures it opens and fails calls instantly, then half-open probes with a single test call to auto-recover. Retries handle single hiccups; the breaker prevents retry storms against a dead provider — they're complementary, not alternatives."
+    def record_success(self) -> None:
+        self.failures = 0
+        self.opened_at = None
 
-## Hinglish Explanation
+    def record_failure(self) -> None:
+        self.failures += 1
+        if self.failures >= self.failure_threshold:
+            self.opened_at = time.monotonic()
 
-Retry matlab dobara try karna, par sirf transient errors (timeout, 429, 5xx) pe — 400/401 permanent hain, unhe retry karna paisa barbaad. Exponential backoff matlab har retry se pehle double wait (1s, 2s, 4s) — taaki down service pe tornado na karo. Circuit breaker matlab "band darwaze ka board": 5 baar fail hone ke baad calls turant fail karo, thodi der baad ek test call se check karo ki provider wapas zinda hai ya nahi.
+class TransientLLMError(Exception):
+    pass
+```
+
+*(In real Python projects, libraries like **`tenacity`** implement exponential backoff + jitter cleanly with decorators.)*
+
+---
+
+## Common Pitfalls
+
+- **Exponential backoff *without* jitter:** If 200 concurrent requests fail at `12:00:00`, deterministic `2s` backoff slams the provider again at `12:00:02` simultaneously (**thundering herd / retry storm**). Always add random jitter!
+- **Too many retries on interactive endpoints:** `4` retries with `1 + 2 + 4 + 8 = 15s` of sleep on top of `20s` timeouts locks users for 35+ seconds. Keep interactive retries short (`1–2` quick retries, then fail over to another provider!).
+
+---
+
+## Hinglish Summary
+
+Momentary glitches (429 ya timeout) handle karne ke liye **Retry with Exponential Backoff + Jitter** lagao — matlab har retry mein wait time double (`1s → 2s → 4s`) plus thoda random delay (**jitter**), taaki saare users ek hi millisecond par provider ko dubara attack na karein (**retry storm**). Lekin agar provider poora down hai, toh **Circuit Breaker** use karo: lagatar 5 failures ke baad circuit **OPEN** ho jata hai aur calls turant fail-fast hokar backup provider par shift ho jaate hain, phir 30s baad ek test probe (**HALF-OPEN**) se check karta hai ki provider theek hua ya nahi.
+
+---
+
+## Interview Corner
+
+**Q1: Why is random "jitter" essential in exponential backoff?**
+> Without jitter, hundreds of clients that failed at the exact same moment retry in lockstep (`+1s`, `+2s`, `+4s`), creating synchronized traffic spikes (**thundering herd**) that keep crashing the recovering provider.
+
+**Q2: How does a Circuit Breaker save latency during an outage compared to plain retries?**
+> When a provider is completely down, plain retries still burn `timeout × retries` seconds on every incoming user request. Once the circuit trips **OPEN**, requests fail in `<1ms` and route immediately to a backup provider or fallback.
+
+---
+
+[← Previous: Why LLM Systems Fail](./01-why-llm-systems-fail.md) | [Next: Failover, Fallback & Validation →](./03-failover-fallback-validation.md)

@@ -1,92 +1,48 @@
-# Agentic AI — Mental Model (Folder Summary)
+[← Previous: Memory, Planning & Limits](./03-memory-planning-limitations.md) | [Next: Why Orchestration & Workflow vs Agent →](../08-agent-orchestration/01-why-orchestration-workflow-vs-agent.md)
 
-## 1. What is it?
+# Module 07 Cheat Sheet: Agentic AI
 
-One page compressing agentic AI into a single picture.
+## TL;DR
 
-## 2. Why this summary exists
+`Agent = LLM + Goal + Tools + Memory + Loop + Stop Condition`.
+Use the **simplest architecture that works**: `Single Prompt → Deterministic Workflow → Single Agent → Multi-Agent`.
 
-Three files → one diagram + one paragraph you can say in an interview.
+---
 
-## 3. The Full Agent Picture
+## Architecture Decision Ladder
 
-```
-                 GOAL
-                  |
-                  v
-        +------------------+
-        |      AGENT       |
-        |                  |
-        |   +----------+   |
-        |   |   LLM    |   |     MEMORY
-        |   | (decide) |   |   - short: state/messages
-        |   +----+-----+   |   - long: vector store
-        |        |         |
-        |   PLAN (to-do / ReAct thoughts)
-        |        |         |
-        |   ACT (tool)     |
-        |        |         |
-        |   OBSERVE (result appended to state)
-        |                  |
-        +--------+---------+
-                 |
-      goal met? max steps? need human?
-                 |
-                 v
-            RESULT
+```mermaid
+flowchart LR
+    A["1. Single Prompt\n(Cheapest, Fastest)"] -->|"Need live data / private docs"| B["2. RAG / Single Tool Call"]
+    B -->|"Known multi-step sequence"| C["3. Deterministic Workflow"]
+    C -->|"Steps unknown upfront"| D["4. Autonomous Agent Loop"]
 ```
 
-## 4. The One-Formula
+---
 
-```
-Agent = LLM + Goal + Tools + Memory + Loop + Stop condition
-```
+## Pre-Ship Agent Safety Checklist
 
-Remove any piece: no goal = wandering; no tools = just a chatbot; no loop = one-shot call; no stop = infinite loop; no memory = repeats work.
+- [ ] **Hard `max_steps` limit** (`8–15`) + **token/dollar budget cap**.
+- [ ] **Tool output truncation** so one huge API/web result doesn't blow the context window.
+- [ ] **Pydantic validation + error-as-message** on every tool call.
+- [ ] **Human-in-the-loop (HITL)** confirmation before destructive writes (payments, DB deletes, external emails).
+- [ ] **Loop / duplicate-call detector** (break if the agent calls the exact same tool + args twice in a row).
+- [ ] **Full trajectory logging** (record every thought, tool call, argument, and observation).
 
-## 5. Key Numbers & Rules
+---
 
-- Each loop step = 1 LLM call (cost × steps).
-- Always set max steps (e.g., 10–20).
-- Risky actions → human approval.
-- Log every step — non-deterministic paths need traces.
+## Hinglish Summary
 
-## 6. Important Terms recap
+Ek line ka formula yaad rakho: **`Agent = LLM + Goal + Tools + Memory + Loop + Stop Condition`**. Har problem ke liye agent mat banao — pehle dekho kya single prompt, RAG, ya fixed workflow se kaam chal jayega? Agent tabhi lao jab steps runtime par depend karte hon, aur launch karne se pehle `max_steps`, tool truncation, duplicate-call check, aur HITL approval zaroor lagao.
 
-Autonomy, trajectory, ReAct, state, observation, termination, short/long-term memory, plan-then-execute, human-in-the-loop.
+---
 
-## 7. Comparisons recap
+## Mini Practice Challenge
 
-| Plain LLM | Agent |
-|---|---|
-| One response | Multi-step to goal |
-| Code controls flow | Model controls flow |
+Modify the `run_agent()` loop from [02-agent-loop-and-react.md](./02-agent-loop-and-react.md) to add:
+1. A **duplicate tool-call guard** that detects if the agent asks for the exact same `(tool_name, arguments)` twice in consecutive steps and injects `"You already tried that exact call with the same arguments; try another approach or stop."`
+2. A **character cap (`4000` chars)** truncating oversized tool results cleanly.
 
-| Workflow | Agent |
-|---|---|
-| Fixed coded steps | Dynamic chosen steps |
-| Predictable | Flexible but riskier |
+---
 
-## 8. Common Misunderstandings recap
-
-Agents aren't smarter LLMs, they're LLMs plus loop/tools/memory/autonomy; they're not always better; they don't remember automatically; they need stop conditions.
-
-## 9. When to Use an Agent (honest answer)
-
-```
-Use an agent when:      the steps CANNOT be known in advance
-Use a workflow when:    the steps ARE known (cheaper, predictable)
-Use a plain prompt when: one call suffices (cheapest, most reliable)
-```
-
-## 10. Connection to Previous
-
-Tool calling (hands) + RAG (knowledge) + loop (autonomy) = agent. The natural next layer of the same story.
-
-## 11. Connection to Next
-
-One agent in a while-loop is fine for small tasks. But real systems need fixed sequences, parallel branches, approvals, retries — structure around the intelligence. That structure is **orchestration**.
-
-## 12. One-Minute Explanation
-
-"An agent is an LLM plus a goal, tools, memory, and a think-act-observe loop with a stop condition. It differs from a plain LLM call because the model, not my code, chooses the steps. Short-term memory is the task's message history; long-term memory lives in a vector store. Agents trade predictability for flexibility — they cost more per task and can wander — so I use them only when steps can't be known in advance, always with max-step limits and logging. When structure is needed around them, that's orchestration."
+[← Previous: Memory, Planning & Limits](./03-memory-planning-limitations.md) | [Next: Why Orchestration & Workflow vs Agent →](../08-agent-orchestration/01-why-orchestration-workflow-vs-agent.md)

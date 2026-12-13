@@ -1,75 +1,105 @@
-# LLM API Concept & Request–Response Lifecycle
+[← Previous: Module 02 Cheat Sheet](../02-prompt-engineering/04-prompt-engineering-mental-model.md) | [Next: Message Roles & Statelessness →](./02-message-roles-and-statelessness.md)
 
-## 1. What is it?
+# LLM APIs & the Request–Response Lifecycle
 
-An **LLM API** is how software talks to an LLM: you send a structured HTTP request (messages + settings), and a server running the model sends back generated text. Providers: OpenAI, Anthropic, Google, Groq, OpenRouter, etc.
+## TL;DR
 
-## 2. Why does it exist?
+Calling an LLM in software means sending an authenticated HTTPS `POST` request from your **backend** (never the browser) containing `model`, `messages`, and generation settings, and receiving generated text plus crucial metadata (`usage` and `finish_reason`).
 
-You cannot run a 70-billion-parameter model inside your laptop's web app. Providers host the huge model on GPUs; the API is the door to it. Your backend calls it like any other external service.
+> **Analogy:** Calling an LLM API is like calling any external microservice (Stripe/Twilio) — except latency is measured in seconds, billing is per token, and every response must be validated because the output is non-deterministic.
 
-## 3. Simple Mental Model
+---
 
-It's exactly like calling any backend API (you know this from backend dev) — except the "database" is a giant text predictor. Input: an array of messages. Output: text + metadata (tokens used, finish reason).
+## Architecture: Why Your Backend Must Proxy Every Call
 
-## 4. How it Works — Lifecycle
+Never expose LLM API keys in frontend JS/mobile apps — anyone can extract the key from DevTools and burn your quota in minutes. Always route `Client → Your Backend (FastAPI/Node) → LLM Provider`.
 
-```
-1. Your app builds the request  (messages, model, temperature, max_tokens)
-2. HTTPS POST to provider endpoint  (with API key)
-3. Provider authenticates, rate-checks, queues on GPU
-4. Model generates token by token
-5. Response returned: text + usage + finish_reason
-6. Your app parses, validates, uses the text
-```
+```mermaid
+sequenceDiagram
+    participant U as Frontend UI
+    participant B as Backend API (FastAPI)
+    participant P as LLM Provider (GPUs)
 
-## 5. ASCII Architecture
-
-```
-+--------+   HTTPS    +-----------+        +----------------+
-| Client | ---------> |  FastAPI  | -----> |  LLM Provider  |
-| (UI)   | <--------- |  backend  | <----- |  (GPU servers) |
-+--------+            +-----------+        +----------------+
-   JSON JSON              API key kept secret here
+    U->>B: POST /chat {message} (User JWT auth)
+    Note over B: Auth check, rate limit, inject system prompt & API key
+    B->>P: POST /v1/chat/completions (Authorization: Bearer SK_...)
+    P-->>B: 200 OK {choices, usage, finish_reason}
+    Note over B: Log tokens/cost, validate output
+    B-->>U: JSON / SSE Stream
 ```
 
-The API key lives in the BACKEND, never in the browser/frontend.
+---
 
-## 6. Important Terms
+## Real Python Request & Response Inspection
 
-- **Endpoint**: the URL you POST to.
-- **API key**: secret that identifies and bills you.
-- **Request body**: messages array + parameters (model, temperature, max_tokens, stream).
-- **finish_reason**: why generation stopped (`stop`, `length`, `tool_call`).
-- **usage**: how many tokens input/output — the billing basis.
+Always inspect **`finish_reason`** and **`usage`** — checking only `response.choices[0].message.content` hides silent truncation!
 
-## 7. What happens internally?
+```python
+import os
+from openai import OpenAI
 
-Your messages → tokenized → model inference → tokens streamed/returned → response JSON. Provider handles queuing, GPUs, and scaling — you handle calls, prompts, and failures.
+client = OpenAI(api_key=os.environ["OPENAI_API_KEY"], timeout=30.0)
 
-## 8. How is it different?
+response = client.chat.completions.create(
+    model="gpt-4o-mini",
+    temperature=0.2,
+    max_tokens=200,
+    messages=[
+        {"role": "system", "content": "Answer in one concise sentence."},
+        {"role": "user", "content": "Why do HTTP 429 errors happen?"},
+    ],
+)
 
-| | Normal REST API | LLM API |
+choice = response.choices[0]
+print("Answer:", choice.message.content)
+print("Finish reason:", choice.finish_reason)  # "stop" | "length" | "tool_calls" | "content_filter"
+print("Tokens used:", response.usage.prompt_tokens, "in /", response.usage.completion_tokens, "out")
+```
+
+### What `finish_reason` Values Mean for Your Code
+
+| `finish_reason` | Meaning | What Your App Must Do |
 |---|---|---|
-| Response | Fixed, deterministic | Generated, variable |
-| Failure types | 4xx/5xx | 4xx/5xx + bad content + slow tokens |
-| Latency | Milliseconds | Seconds |
-| Cost | ~Free per call | Per token |
+| `stop` | Model finished naturally | Proceed to parse/return answer |
+| `length` | Hit `max_tokens` (truncated mid-sentence or mid-JSON!) | Increase `max_tokens`, trim prompt, or warn user |
+| `tool_calls` | Model paused to request a function/tool execution | Validate & execute tool, send result back |
+| `content_filter` | Safety filter blocked generation | Return safe fallback message |
 
-## 9. Common Misunderstandings
+---
 
-- ❌ "Call the LLM directly from the frontend." Exposes your key; always proxy via backend.
-- ❌ "Same prompt = same answer." Temperature > 0 makes outputs vary.
-- ❌ "API call is instant." It takes seconds — design for latency.
+## Normal REST API vs LLM API
 
-## 10. Connection to Previous
+| Dimension | Typical CRUD REST API | LLM API |
+|---|---|---|
+| **Response shape** | Deterministic schema from DB | Probabilistic text / JSON |
+| **Latency** | 10–100 ms | 0.5–15+ seconds |
+| **Failure modes** | HTTP 4xx / 5xx | HTTP 4xx/5xx + slow stream + *valid HTTP 200 with bad content* |
+| **Cost driver** | Compute/DB per request | Per input + output token |
 
-Prompt engineering defined WHAT to send. This file defines HOW it travels: the HTTP request and its lifecycle.
+---
 
-## 11. Connection to Next
+## Common Pitfalls
 
-Inside the request lives a list of **messages with roles** (system, user, assistant) — the structure that makes conversations work.
+- **Ignoring `finish_reason == "length"`:** If a JSON response cuts off at `max_tokens`, `json.loads()` fails. Always verify `finish_reason == "stop"` before parsing JSON.
+- **No HTTP timeout:** Default SDK timeouts can exceed 60–600 seconds, tying up FastAPI/Gunicorn workers. Always set an explicit request timeout (e.g., `15–30s`).
+- **Storing API keys in `.env` committed to Git:** Keep secrets in environment variables / secret managers and add `.env` to `.gitignore`.
 
-## 12. One-Minute Explanation
+---
 
-"An LLM API works like any REST API: my backend sends a POST with a messages array and parameters like temperature, using an API key stored only server-side. The provider runs the model on GPUs, generates token by token, and returns text plus usage and finish_reason. Key differences from normal APIs: latency is seconds, cost is per token, and the response is non-deterministic — so I design for validation and failure handling from day one."
+## Hinglish Summary
+
+LLM API call karna bilkul normal external REST API call jaisa hi hai — bas API key hamesha **backend** par rakho (frontend mein kabhi nahi), request ko explicit `timeout` do, aur response aane par sirf text mat padho: **`finish_reason`** (`stop` vs `length` vs `tool_calls`) aur **`usage`** (input/output tokens) zaroor check karo. Agar `finish_reason == "length"` aaya, matlab answer beech mein cut gaya hai!
+
+---
+
+## Interview Corner
+
+**Q1: Why should you check `finish_reason` on every LLM API response?**
+> Because HTTP `200 OK` only means the API request succeeded, not that the answer is complete. If `finish_reason` is `length`, your JSON or answer was cut off mid-generation; if it's `tool_calls`, you must execute a tool rather than showing `content` (which may be `None`).
+
+**Q2: Why shouldn't a React/mobile client call OpenAI/Gemini directly?**
+> Embedding API keys in client code exposes them to anyone inspecting network traffic or app bundles, and removes server-side rate limiting, auth, prompt secrecy, and cost controls.
+
+---
+
+[← Previous: Module 02 Cheat Sheet](../02-prompt-engineering/04-prompt-engineering-mental-model.md) | [Next: Message Roles & Statelessness →](./02-message-roles-and-statelessness.md)

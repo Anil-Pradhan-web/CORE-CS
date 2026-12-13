@@ -1,83 +1,96 @@
-# Model Selection, Token Usage & Cost, Streaming, Sync vs Async
+[← Previous: Message Roles & Statelessness](./02-message-roles-and-statelessness.md) | [Next: Provider Abstraction Cheat Sheet →](./04-provider-abstraction-mental-model.md)
 
-## 1. What is it?
+# Model Tiers, Cost Math, Streaming, Async, Prompt Caching & Batch APIs
 
-The practical decisions of every integration:
-- **Model selection**: which model to use (big vs small, cheap vs smart).
-- **Token usage & cost**: you pay per token, in and out.
-- **Streaming**: receiving tokens as they're generated instead of all at once.
-- **Sync vs async**: blocking a thread while waiting vs continuing other work.
+## TL;DR
 
-## 2. Why does it exist?
+Production LLM integration balances **Quality, Latency, and Cost**. Use **Async I/O** so slow network calls don't block your server, **Streaming (SSE)** to slash perceived latency (**TTFT**), **Prompt Caching** to cut repeated prefix costs by 50–90%, and **Batch APIs** for 50%-off offline background jobs.
 
-Real apps must balance quality, speed, and money. A giant model is great but slow and expensive; a small model is fast and cheap but weaker. Streaming exists because generation takes seconds — users should see text appear immediately, not stare at a spinner.
+> **Analogy:** **Non-streaming** is waiting 5 seconds for a full bucket of water; **Streaming** is opening the tap so water flows right away. **Prompt Caching** is keeping your giant restaurant menu pre-printed on the table instead of re-reading it from scratch for every single customer.
 
-## 3. Simple Mental Model
+---
 
-Cost = (input tokens + output tokens) × price per token. Streaming = water flowing from a tap instead of waiting for the full bucket.
+## Latency Metrics: TTFT vs TPOT
 
-## 4. How it Works
+- **TTFT (Time To First Token):** How long before the user sees the *first* word (matters hugely for chat UX; target `< 500–800ms`).
+- **TPOT (Time Per Output Token) / TPS:** Generation speed after the first token arrives (e.g., 60–150 tokens/sec).
+- **Important Myth:** Streaming does **not** make total generation faster — it cuts **TTFT**, making UX feel responsive while total completion time stays roughly the same.
 
-**Model selection factors:**
+---
 
-| Factor | Big model | Small model |
-|---|---|---|
-| Quality | High | Task-dependent |
-| Latency | Slow (seconds) | Fast |
-| Cost | High | Low |
-| Use | Complex reasoning, agents | Classification, extraction, simple chat |
+## Async + Streaming in Python (`AsyncOpenAI`)
 
-**Cost:** output tokens usually cost ~3–5× input tokens. Long chat histories = recurring input cost on EVERY call.
+LLM calls are **I/O-bound** (waiting on provider GPUs over HTTPS). In FastAPI, synchronous `OpenAI()` inside an `async def` route blocks the entire event loop! Always use `AsyncOpenAI()` for async backends.
 
-**Streaming:** provider sends server-sent events (chunks of tokens); your app forwards them to the UI progressively.
+```python
+import asyncio
+from openai import AsyncOpenAI
 
-**Sync vs async:**
+client = AsyncOpenAI()
 
+async def stream_answer(prompt: str) -> None:
+    stream = await client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": prompt}],
+        stream=True,
+        stream_options={"include_usage": True},  # get token usage on final chunk!
+    )
+    async for chunk in stream:
+        if chunk.choices and chunk.choices[0].delta.content:
+            print(chunk.choices[0].delta.content, end="", flush=True)
+        if chunk.usage:
+            print(f"\n[Usage] in={chunk.usage.prompt_tokens}, out={chunk.usage.completion_tokens}")
+
+# asyncio.run(stream_answer("Explain async I/O in 2 lines."))
 ```
-SYNC:   request -> [thread waits 3s] -> response      (simple, blocks)
-ASYNC:  request -> thread free for other users  -> callback/completes later
-```
 
-## 5. ASCII: Streaming vs normal
+---
 
-```
-Normal:   [...........wait 4s..........][full answer appears]
-Streaming:[word][word][word][word]... appears as generated
-```
+## Two Huge Cost-Cutting Features Freshers Should Know
 
-## 6. Important Terms
+### 1. Prompt Caching (Prefix Caching)
+When your requests share a large static prefix (a 3,000-token system prompt + tool schemas + fixed reference docs), providers cache the attention KV states for that prefix:
+- **Savings:** Typically **50%–90% cheaper** on cached input tokens + much lower TTFT.
+- **Golden Rule:** Always put **static content first** (System prompt, Tools, Static Knowledge) and **dynamic content last** (user query, timestamp, volatile RAG chunks). Putting `Current time: 12:04:01` at line 1 of your system prompt *destroys* cache hits!
 
-- **Token pricing tier**: input/output per-1M-token rates.
-- **Latency**: time to first token (TTFT) vs total time.
-- **Throughput**: tokens per second.
-- **Concurrency**: handling many user requests simultaneously (why async matters for backends).
+### 2. Batch APIs (Offline Processing)
+If you need to classify 50,000 support tickets or run nightly evals and don't need an instant reply (24-hour SLA):
+- Submit a JSONL file to the **Batch API** → typically **50% cheaper** with separate, higher rate limits.
 
-## 7. What happens internally?
+---
 
-Streaming uses an open HTTP connection; the provider pushes token chunks as the model emits them. Async works because the HTTP call is I/O-bound — your thread isn't computing, just waiting, so it can serve other requests meanwhile.
+## Model Tiering Strategy
 
-## 8. How is it different?
-
-| | Streaming | Non-streaming |
+| Tier | Examples | Cost & Speed | When to Use |
 |---|---|---|---|
-| UX | Feels instant | Feels slow |
-| Parsing | Incremental chunks | One complete JSON |
-| Good for | Chat UIs | Background jobs, APIs returning JSON |
+| **Small / Fast** | `gpt-4o-mini`, `gemini-2.5-flash`, `claude-haiku` | Very cheap, lowest latency | Routing, classification, JSON extraction, simple RAG |
+| **Flagship** | `gpt-4o`, `claude-sonnet`, `gemini-2.5-pro` | Medium-high cost | Complex code gen, subtle synthesis, multi-tool agents |
+| **Reasoning** | `o3`/`o4-mini`, thinking models | Highest latency & output token cost | Hard debugging, math, multi-constraint planning |
 
-## 9. Common Misunderstandings
+---
 
-- ❌ "Streaming makes the model faster." Total generation time is the same — it only *feels* faster (first token arrives sooner).
-- ❌ "Always use the biggest model." Many production steps (classification, extraction) work great on small/cheap models.
-- ❌ "Sync is wrong." For scripts and simple flows sync is perfectly fine; async matters under load.
+## Common Pitfalls
 
-## 10. Connection to Previous
+- **Streaming structured JSON blindly to the frontend:** Partial JSON breaks parsers; buffer until complete or use incremental partial-JSON parsers only if the UI requires live field rendering.
+- **Forgetting `stream_options={"include_usage": True}`:** Without it, streaming responses don't report token usage, breaking your cost tracking!
+- **Putting dynamic variables at the start of the System Prompt:** Breaks prefix prompt caching on every request.
 
-Previous: message roles and statelessness. This file: the economic and performance dimensions of those same requests.
+---
 
-## 11. Connection to Next
+## Hinglish Summary
 
-You'll likely use more than one provider (cost, capability). Next: **provider abstraction** — designing so you can swap providers without rewriting your app.
+Backend mein LLM call ek slow **I/O task** hai — isliye FastAPI mein hamesha `AsyncOpenAI` use karo taaki baaki users block na hon. Live chat UI mein **Streaming** lagao taaki user ko pehla word turant dikhe (**TTFT** kam ho). Cost bachane ke 3 pro tareeke yaad rakho: **1) Model tiering** (simple kaam mini/flash model se, mushkil kaam flagship se), **2) Prompt Caching** (static system prompt/tools hamesha upar rakho, timestamp jaisi dynamic cheez niche), aur **3) Batch API** (overnight bulk jobs ke liye ~50% sasta).
 
-## 12. One-Minute Explanation
+---
 
-"When integrating LLMs I choose models per task: big models for complex reasoning, small ones for cheap high-volume steps. Cost is per token, with output tokens costing more, and chat history re-billed as input tokens every call. Streaming sends tokens as they're generated — it doesn't speed up generation, it just improves perceived latency. On the backend, LLM calls are slow I/O, so I use async to keep the server responsive under concurrency."
+## Interview Corner
+
+**Q1: Does streaming reduce total LLM execution time or cost?**
+> No — total generation time and token cost stay virtually identical. Streaming only reduces **Time To First Token (TTFT)** so users read the beginning immediately instead of waiting for the full response.
+
+**Q2: How do you structure prompts to maximize Prompt Caching hits?**
+> Keep a **strictly identical static prefix** at the top (`system` instructions + tool schemas + shared docs) and push anything request-specific (timestamps, user IDs, live RAG chunks, user query) to the bottom.
+
+---
+
+[← Previous: Message Roles & Statelessness](./02-message-roles-and-statelessness.md) | [Next: Provider Abstraction Cheat Sheet →](./04-provider-abstraction-mental-model.md)

@@ -1,80 +1,103 @@
-# Document Ingestion & Chunking
+[← Previous: Why RAG & Architecture](./01-why-rag-and-architecture.md) | [Next: Embeddings & Vector DBs →](./03-embeddings-and-vector-database.md)
 
-## 1. What is it?
+# Document Ingestion & Chunking Strategies
 
-- **Document ingestion**: the offline phase where raw documents (PDFs, web pages, markdown, DB rows) are loaded, cleaned, and converted into searchable pieces.
-- **Chunking**: splitting each document into small, meaningful pieces (chunks), because whole documents are too big for embeddings and prompts to work well.
+## TL;DR
 
-## 2. Why does it exist?
+You cannot embed a 100-page PDF into one vector — its meaning gets blurred and it wastes prompt space. **Ingestion** cleans raw files (PDF, Markdown, HTML), splits them into coherent **chunks** (`200–800` tokens with `10–20%` overlap), attaches **metadata** (`source`, `page`, `tenant_id`), and indexes them.
 
-You can't embed a 100-page PDF as one vector — the meaning gets diluted and the chunk won't fit in context. Retrieval precision requires small, self-contained pieces: you want to retrieve the *paragraph about refunds*, not the whole manual.
+> **Analogy:** Chunking is cutting a thick textbook into self-contained index cards. Cut too small and sentences lose meaning; cut too large and each card mixes 5 unrelated topics.
 
-## 3. Simple Mental Model
+---
 
-Chunking = cutting a book into index cards. Each card should make sense alone. If a card contains half a sentence, it's useless; if it contains 10 chapters, it's too vague.
+## The 6-Step Ingestion Pipeline
 
-## 4. How it Works — Ingestion Pipeline
-
-```
-1. LOAD      - read PDFs/HTML/DOCX/DB -> plain text
-2. CLEAN     - remove headers, boilerplate, broken characters
-3. CHUNK     - split into ~200-800 token pieces
-4. OVERLAP   - repeat ~10-20% of each chunk in the next
-5. ATTACH METADATA - source file, page, section, date
-6. EMBED     - each chunk -> vector
-7. STORE     - vector + text + metadata in vector store
+```mermaid
+flowchart LR
+    L["1. Load\n(PDF, DOCX, HTML, MD)"] --> C["2. Clean\n(Strip headers, navbars, OCR junk)"]
+    C --> CH["3. Chunk\n(Split + 10-20% Overlap)"]
+    CH --> M["4. Metadata\n(source, page, heading, tenant_id)"]
+    M --> E["5. Embed\n(Batch API calls)"]
+    E --> S["6. Upsert\n(Vector DB with doc hash)"]
 ```
 
-## 5. ASCII: Why overlap matters
+### Why Overlap Matters
 
+Without overlap, a critical sentence split across a hard boundary (`...valid for 30` | `days after purchase...`) loses half its context in both chunks. Repeating `10–20%` of boundary tokens keeps sentences intact across neighbors.
+
+---
+
+## Chunking Strategies Compared
+
+| Strategy | How It Splits | Pros | Best Used For |
+|---|---|---|---|
+| **Fixed-Size** | Every `N` characters/tokens | Simple, predictable sizes | Quick prototypes |
+| **Recursive Character / Token** | Tries `\n\n` → `\n` → `. ` → ` ` | Preserves paragraphs & sentences (**default baseline**) | General prose, articles, support docs |
+| **Structure / Markdown-Aware** | Splits on `# Headings`, code blocks, tables | Keeps sections & tables intact | Technical docs, API guides, codebases |
+| **Semantic Chunking** | Embeds sentences; splits where similarity drops | Topic-coherent chunks | Long messy transcripts without headings |
+| **Parent-Document (Small-to-Big)** | Indexes small chunks (`~200` tokens) for precision, returns parent section (`~1000` tokens) to LLM | Best of both worlds: sharp retrieval + rich LLM context! | Production policy/legal/technical RAG |
+
+---
+
+## Real Python Example: Recursive Token-Aware Chunker
+
+```python
+import tiktoken
+
+def chunk_text(
+    text: str,
+    chunk_tokens: int = 400,
+    overlap_tokens: int = 60,
+    encoding_name: str = "cl100k_base",
+) -> list[str]:
+    enc = tiktoken.get_encoding(encoding_name)
+    tokens = enc.encode(text)
+    chunks: list[str] = []
+
+    step = max(1, chunk_tokens - overlap_tokens)
+    for start in range(0, len(tokens), step):
+        window = tokens[start : start + chunk_tokens]
+        chunks.append(enc.decode(window))
+        if start + chunk_tokens >= len(tokens):
+            break
+    return chunks
+
+# For Markdown/PDFs in real apps, prefer paragraph/heading-aware splitters
+# (e.g., MarkdownHeaderTextSplitter + RecursiveCharacterTextSplitter)
 ```
-Bad (hard cut):
-[...refund policy within 30 days of purch][ase from the official store...]
-   meaning split across chunks -> both chunks weak
 
-Good (overlap):
-[...refund policy within 30 days of purchase...]
-                    [...days of purchase from the official store...]
-   shared boundary text -> each chunk self-contained
-```
+---
 
-## 6. Chunking Strategies
+## Handling Tricky Real-World Docs (PDFs & Tables)
 
-| Strategy | How | Best for |
-|---|---|---|
-| Fixed size | every N tokens | quick baseline |
-| Recursive | split by paragraph → sentence → word | general purpose (most common) |
-| Semantic | split where topic changes | high precision |
-| Structure-based | by headings/sections | docs, manuals, code |
+Most RAG systems fail not on clean Markdown, but on **multi-column PDFs, scanned images, and Markdown/HTML tables**:
+- Naive `pypdf` extraction scrambles 2-column layouts and flattens tables into unreadable gibberish.
+- **Production fixes:** Use layout-aware parsers (**Docling**, **PyMuPDF4LLM**, **Unstructured**, or Vision-LLM PDF parsing) that convert tables into clean Markdown/HTML, and **never split a table mid-row**!
+- **Contextual Retrieval trick:** Prepend document title + section heading to every chunk before embedding (`"[Doc: Leave Policy | Section: Parental Leave] ...chunk text..."`) so pronouns like *"it"* or *"this benefit"* aren't orphaned.
 
-## 7. Important Terms
+---
 
-- **Chunk size**: tokens per chunk — small = precise retrieval but missing context; large = context but diluted vectors.
-- **Overlap**: repeated text between consecutive chunks to protect boundary meaning.
-- **Metadata**: labels (source, page, section) stored with each chunk for filtering and citations.
+## Common Pitfalls
 
-## 8. What happens internally?
+- **Deleting/re-indexing duplicates on updates:** Store a content hash (`sha256`) and `doc_id` in metadata so re-ingesting updated docs replaces old chunks cleanly instead of duplicating stale answers.
+- **Forgetting multi-tenant metadata:** In SaaS apps, always attach `tenant_id` / `user_role` to every chunk so retrieval filters out unauthorized docs *before* the LLM ever sees them.
 
-Embedding a chunk produces ONE vector summarizing its meaning. A large mixed-topic chunk produces a blurred vector that matches nothing well. This is the mathematical reason chunk size matters.
+---
 
-## 9. Common Misunderstandings
+## Hinglish Summary
 
-- ❌ "Smaller chunks are always better." Too small = the retrieved text lacks context to answer from.
-- ❌ "Chunking is a solved detail." It's often THE difference between a great and terrible RAG system.
-- ❌ "Ingestion is one-time forever." Documents change; you need an update/re-index strategy.
+**Ingestion** offline pipeline hai jo raw documents (PDF, HTML, Markdown) ko clean karke searchable **chunks** mein todta hai. Agar chunk bahut bada hoga toh vector blur ho jayega; bahut chhota hoga toh adha context gayab hoga — isliye usually **300–600 tokens + 10–20% overlap** default rakhte hain. Real projects mein plain `pypdf` tables aur 2-column PDFs kharab kar deta hai, isliye layout-aware parsers use karo, har chunk mein heading context + metadata (`source`, `page`, `tenant_id`) jodo, aur **Parent-Document chunking** (search chhote chunk par, LLM ko bada parent section do) use karke precision + context dono paao.
 
-## 10. Connection to Previous
+---
 
-Previous: RAG architecture overview. This file is Phase 1 — without good chunks, Phase 2 retrieves noise.
+## Interview Corner
 
-## 11. Connection to Next
+**Q1: How do you choose `chunk_size`? What happens if it is too small vs too large?**
+> Too small (`50` tokens): sharp vector match, but retrieved snippets lack surrounding context so the LLM can't answer. Too large (`2,000` tokens): one vector averages multiple unrelated topics, hurting retrieval accuracy and bloating prompt cost. Start around `300–500` tokens with `10–15%` overlap (or use **small-to-big / parent-document** chunking).
 
-Chunks exist to be embedded and stored — next: embeddings in RAG and the vector database.
+**Q2: How do you handle document updates or deletions in a RAG pipeline?**
+> Assign deterministic chunk IDs tied to `doc_id` and track a `content_hash`. When a document updates, delete all existing vectors matching `metadata.doc_id` and upsert the newly chunked vectors.
 
-## 12. One-Minute Explanation
+---
 
-"Ingestion converts raw documents into searchable pieces: load, clean, chunk, attach metadata, embed, store. Chunking splits text into roughly 200–800 token self-contained pieces, often with 10–20% overlap so boundary meaning survives. Chunk size is a precision-vs-context trade-off, and strategy matters — recursive splitting by paragraph/sentence is the common default. Retrieval quality, and therefore answer quality, depends heavily on this phase."
-
-## Hinglish Explanation
-
-Ingestion matlab documents ko process karna: load karo, saaf karo, chhote chunks mein todo, metadata lagao, embed karo, store karo. Chunking matlab book ko index cards mein kaatna — har card khud ka meaning ho. Overlap matlab do chunks ke beech thoda text repeat karna, taaki sentence ka meaning na kate. Chhota chunk = precise search, bada chunk = zyada context — dono ke beech balance chahiye.
+[← Previous: Why RAG & Architecture](./01-why-rag-and-architecture.md) | [Next: Embeddings & Vector DBs →](./03-embeddings-and-vector-database.md)

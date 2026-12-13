@@ -1,118 +1,118 @@
+[← Previous: Module 04 Cheat Sheet](../04-semantic-search/04-semantic-search-mental-model.md) | [Next: Ingestion & Chunking →](./02-ingestion-and-chunking.md)
+
 # Why RAG Exists & RAG Architecture
 
-## 1. What is it?
+## TL;DR
 
-**RAG (Retrieval-Augmented Generation)**: before answering, the system FIRST retrieves relevant documents from your data, then the LLM answers using that retrieved text.
+**RAG (Retrieval-Augmented Generation)** retrieves relevant snippets from your live/private data at query time and injects them into the LLM's prompt before generating an answer. It turns a closed-book guessing game into an **open-book exam** with verifiable citations.
 
-## 2. Why does it exist?
+> **Analogy:** Without RAG, an LLM takes a closed-book exam from stale memory (so it guesses/hallucinates). With RAG, a clerk hands it the exact 3 relevant handbook pages right before it answers.
 
-The LLM has three fatal gaps:
-1. It doesn't know your private data (company docs, your DB).
-2. Its knowledge is frozen (no recent events).
-3. It hallucinates when it doesn't know.
+---
 
-RAG fixes all three by putting the REAL facts into the prompt right before answering. The LLM stops guessing and starts reading.
+## Why RAG Solves Three Fatal LLM Gaps
 
-## 3. Simple Mental Model
+1. **Private Data:** LLMs never trained on your company's internal docs, Notion pages, or customer database.
+2. **Freshness:** Training weights are frozen at a cutoff date; docs change daily.
+3. **Hallucination & Citations:** Grounding the prompt in retrieved passages dramatically reduces fabrication and lets your UI link exact source citations (`[source: policy.pdf, p. 4]`).
 
-RAG = **open-book exam**. Without RAG, the model takes a closed-book exam from memory (hallucination risk). With RAG, you hand it the exact relevant pages first, and it answers from them.
+---
 
-## 4. How it Works (two phases)
+## Two-Phase RAG Architecture
 
-```
-PHASE 1 - INDEXING (offline, once)
-Documents -> Chunking -> Embeddings -> Vector Store
+```mermaid
+flowchart TD
+    subgraph Offline["Phase 1: Offline Indexing Pipeline"]
+        D["Raw Docs (PDF, MD, HTML)"] --> C["Clean & Chunk"]
+        C --> E["Embedding Model"]
+        E --> V["Vector DB (+ Text & Metadata)"]
+    end
 
-PHASE 2 - RETRIEVAL + GENERATION (every user question)
-Question -> Query Embedding -> Vector Search -> Top-k chunks
-        -> chunks injected into prompt -> LLM -> grounded answer
-```
-
-## 5. ASCII Architecture (the classic RAG diagram)
-
-```
-INDEXING:
-Documents
-   |
-   v
-Chunking
-   |
-   v
-Embeddings
-   |
-   v
-Vector Store
-
-QUERY TIME:
-User Query
-   |
-   v
-Query Embedding
-   |
-   v
-Retriever  <----search---->  Vector Store
-   |
-   v
-Relevant Context
-   |
-   v
-LLM  (question + context -> answer)
-   |
-   v
-Answer (grounded, with sources)
+    subgraph Online["Phase 2: Online Query Pipeline"]
+        Q["User Question"] --> QE["Same Embedding Model"]
+        QE --> V
+        V -->|"Top-k Chunks + Sources"| P["Prompt Assembly\n(Rules + Context + Question)"]
+        P --> L["LLM"]
+        L --> A["Grounded Answer + Citations"]
+    end
 ```
 
-## 6. Important Terms
+---
 
-- **Retrieval**: fetching relevant chunks for the question.
-- **Augmented**: the prompt is *augmented* (enriched) with retrieved text.
-- **Grounding**: anchoring the answer in provided facts.
-- **Citations/sources**: telling the user which documents the answer came from.
+## Minimal End-to-End RAG in Python
 
-## 7. What happens internally?
+Here is the core query-time pattern — retrieval feeds context into a tightly grounded prompt:
 
-The retrieved chunks are just more text in the context window. Attention lets the model attend to the injected facts while answering, dramatically reducing hallucination for those facts.
+```python
+from openai import OpenAI
 
-## 8. How is it different?
+client = OpenAI()
 
-### RAG vs Fine-tuning (top interview question!)
+def answer_with_rag(question: str, retriever, top_k: int = 4) -> str:
+    # 1. Retrieve top-k relevant chunks from your vector DB
+    chunks = retriever.search(question, top_k=top_k)
 
-| | RAG | Fine-tuning |
-|---|---|---|
-| What changes | Data in the prompt | Model parameters |
-| Knowledge updates | Instant (add docs) | Requires retraining |
-| Teaches facts | Yes | Poorly |
-| Teaches style/format | Weakly | Yes |
-| Cost to update | Just re-index | Training + data |
-| Traceability | Yes (cite sources) | No |
+    # 2. Format chunks with explicit source IDs so the LLM can cite them
+    formatted_context = "\n\n".join(
+        f"[{i+1}] (source={c['source']}, page={c['page']}): {c['text']}"
+        for i, c in enumerate(chunks)
+    )
 
-### RAG vs Long Context
+    # 3. Grounded prompt with XML delimiters + explicit escape hatch
+    response = client.chat.completions.create(
+        model="gpt-4o-mini",
+        temperature=0.0,
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "Answer ONLY using <context>. Cite sources like [1]. "
+                    "If the answer is not in <context>, reply: 'Not covered in provided documents.'"
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"<context>\n{formatted_context}\n</context>\n\nQuestion: {question}",
+            },
+        ],
+    )
+    return response.choices[0].message.content
+```
 
-| | RAG | Long context window |
-|---|---|---|
-| Method | Retrieve only relevant chunks | Stuff ALL documents into prompt |
-| Cost | Low (few chunks) | Very high (pay for all tokens every call) |
-| Quality | Focused context | "Lost in the middle" degradation |
-| Scale | Millions of docs | Limited by window size |
+---
 
-## 9. Common Misunderstandings
+## RAG vs Fine-Tuning vs Long Context
 
-- ❌ "RAG trains the model." Nothing is trained — it's retrieval + a bigger prompt.
-- ❌ "RAG needs a chatbot." Any LLM feature needing your data benefits.
-- ❌ "Retrieval quality doesn't matter." The answer is only as good as what was retrieved — garbage in, confident garbage out.
+| Dimension | RAG | Fine-Tuning | Stuffing Long Context |
+|---|---|---|---|
+| **Best for** | Dynamic facts, private docs, citations | Fixed tone, format, niche domain behavior | Ad-hoc 1–2 small PDFs in a one-off chat |
+| **Knowledge updates** | Instant (upsert new chunks) | Slow & costly (retrain) | Instant (re-send all text) |
+| **Per-query cost** | Low (only top-k chunks) | Low | Very high (100K+ input tokens every call) |
+| **Traceability** | High (cites exact chunks) | None | Medium |
 
-## 10. Connection to Previous
+---
 
-Semantic search built the retrieval engine. RAG is that engine plugged into the LLM's prompt — retrieval becomes *useful*.
+## Common Pitfalls
 
-## 11. Connection to Next
+- **Thinking RAG trains the model:** Zero weights are updated — RAG is purely retrieval + prompt injection.
+- **Garbage in, confident garbage out:** If retrieval pulls the wrong chunks, even GPT-4/Claude/Gemini cannot rescue the answer. Always inspect retrieved chunks first when debugging!
 
-RAG's first phase starts with raw documents — how you **ingest** them and split into chunks determines everything.
+---
 
-## 12. One-Minute Explanation
+## Hinglish Summary
 
-"RAG means: retrieve relevant documents first, then generate the answer using them. It exists because LLMs don't know private or recent data and hallucinate. The system indexes documents once (chunk → embed → vector store) and at query time embeds the question, retrieves top-k chunks, injects them into the prompt, and the LLM answers grounded in those facts — open-book instead of closed-book. Unlike fine-tuning, RAG updates knowledge instantly and can cite sources; unlike long-context stuffing, it's cheap and focused."
+**RAG (Retrieval-Augmented Generation)** ka concept bilkul simple hai: LLM ko apni memory se guess maarne ki jagah pehle vector DB se relevant document chunks nikaalo (**Retrieval**), unhe prompt mein source labels ke saath inject karo (**Augmented**), aur phir LLM se strictly usi context se jawab likhwao (**Generation**). Ye ek **open-book exam** jaisa hai — model train nahi hota, bas context fresh milta hai aur citations bhi mil jaati hain.
 
-## Hinglish Explanation
+---
 
-RAG ka idea simple hai: pehle relevant documents dhoondo (retrieval), phir unhi ko prompt mein daal kar LLM se jawab likhwao. LLM open-book exam de raha hai — yaad (memory) ke bharose nahi, samne rakhe pages ke bharose. Isse hallucination kam hota hai aur aapka private data bhi use hota hai. Fine-tuning se difference: RAG mein model train nahi hota, sirf context badalta hai.
+## Interview Corner
+
+**Q1: Does RAG update the LLM's weights?**
+> No. RAG operates purely at inference time by retrieving relevant context and placing it into the prompt window.
+
+**Q2: Your RAG chatbot gives wrong answers even though the correct PDF is uploaded. Where do you check first?**
+> Check the **retrieved chunks** before blaming the LLM prompt — in most RAG failures, bad chunking or a retrieval miss prevented the right passage from ever entering the prompt.
+
+---
+
+[← Previous: Module 04 Cheat Sheet](../04-semantic-search/04-semantic-search-mental-model.md) | [Next: Ingestion & Chunking →](./02-ingestion-and-chunking.md)

@@ -1,81 +1,90 @@
-# Hallucination, Limitations & the LLM Mental Model
+[← Previous: Training, Inference & Sampling](./04-training-inference-temperature.md) | [Next: Prompt Anatomy →](../02-prompt-engineering/01-prompt-basics-instructions-context-constraints.md)
 
-## 1. What is it?
+# Hallucinations, LLM Limits & Module 01 Cheat Sheet
 
-**Hallucination**: when an LLM confidently produces information that is wrong or invented — fake facts, fake citations, made-up API names.
+## TL;DR
 
-## 2. Why does it happen?
+**Hallucination** is when an LLM states fabricated information (fake citations, non-existent library methods, wrong numbers) with total confidence. It isn't a rare bug — it is a direct consequence of predicting **statistically plausible** next tokens rather than querying **verified truth**.
 
-Because of HOW the model works, not a bug:
-- It predicts *likely* text, not *verified true* text.
-- Its knowledge is frozen at training time.
-- If it doesn't know, the most "likely sounding" continuation may still be fiction.
+> **Analogy:** An LLM is a charismatic improv actor, not an auditor. If you ask about a book that doesn't exist, an improv actor seamlessly invents an author name to keep the scene flowing.
 
+---
+
+## Why Hallucinations Happen (Root Causes)
+
+```mermaid
+flowchart TD
+    Q["User Prompt"] --> K{"Does prompt + weights\ncontain verified fact?"}
+    K -- "Yes (common training knowledge)" --> A1["Low Risk: Accurate Output"]
+    K -- "No (private docs / recent news / obscure fact)" --> M["Model optimizes for\nfluent, plausible text"]
+    M --> A2["HIGH Risk: Confident Hallucination\n(fake APIs, fake citations, wrong math)"]
 ```
-Question: "Who wrote the book 'Xylophonic Dreams'?"
-LLM thinking: "A book title like this usually has an author name next to it..."
-Answer:      "It was written by Professor Alan Reeves."   <- invented, said confidently
-```
 
-## 3. Simple Mental Model
+### Core LLM Limitations Matrix
 
-An LLM is a brilliant improviser, not a librarian. Ask it about something it never read, it will improvise a plausible-sounding answer instead of saying "I don't know".
-
-## 4. Core Limitations List
-
-| Limitation | Meaning | Later fix |
+| Limitation | Why It Happens | Production Fix |
 |---|---|---|
-| Hallucination | Confident wrong answers | RAG, validation |
-| Knowledge cutoff | Doesn't know recent events | RAG, tools (web search) |
-| No private data | Doesn't know your company docs | RAG |
-| Can't act | Can only produce text, not run things | Tool calling |
-| Context limit | Forgets beyond the window | Chunking, retrieval |
-| Math/reasoning slips | Token prediction ≠ calculator | Tools (calculator), lower temperature |
+| **Hallucination** | Predicts likely text, not truth | **RAG** (grounding), citations, output validation |
+| **Knowledge Cutoff** | Weights frozen after training date | **Web search tool**, live API tools, RAG |
+| **No Private Data** | Never trained on your company DB/PDFs | **RAG** or SQL/API **Tool Calling** |
+| **Cannot Act on Reality** | Only outputs text tokens | **Function / Tool Calling** + server execution |
+| **Context Limit** | Fixed window; middle-context recall drops | **Chunking**, retrieval, history summarization |
+| **Weak Exact Math / Counting** | Predicts token patterns instead of executing arithmetic | **Code interpreter / Calculator tool** |
 
-## 5. ASCII: Hallucination Risk Zones
+---
 
+## How to Detect & Reduce Hallucinations in Code
+
+Never rely on `"Please do not lie"` alone — combine **grounding + explicit escape hatch + deterministic verification**:
+
+```python
+GROUNDED_SYSTEM_PROMPT = """
+You are a customer support assistant.
+Answer ONLY using the provided <context>.
+Rules:
+1. If the answer is not explicitly in <context>, reply: "I don't have that information in the provided documents."
+2. Quote the exact policy ID supporting your answer.
+3. Never guess prices, dates, or package names.
+"""
 ```
-Question about TRAINING knowledge  -> low risk
-Question about obscure/private data -> HIGH risk (will improvise!)
-Question about recent events        -> HIGH risk (data is frozen)
-Calculation                          -> risk (it "guesses" patterns, not computes)
+
+And for **code/package hallucinations** (e.g., an LLM inventing a non-existent Python method or invalid JSON field), add **programmatic validation** (Pydantic / AST / test execution) after the model responds.
+
+---
+
+## Module 01 Mental Map (Quick Revision)
+
+```mermaid
+flowchart LR
+    T["Transformer\n(Self-Attention)"] --> L["LLM\n(Next-Token Predictor)"]
+    L --> C["Tokens & Context\n(Input + Output Budget)"]
+    C --> I["Inference & Sampling\n(temperature / top_p)"]
+    I --> H["Core Reality:\nPlausible != Verified Truth\n-> Need Prompts, RAG, Tools, Evals"]
 ```
 
-## 6. Important Terms
+---
 
-- **Grounding**: anchoring the answer in real provided facts (RAG does this).
-- **Knowledge cutoff**: the date of the newest data in training.
+## Hinglish Summary
 
-## 7. What happens internally?
+**Hallucination** matlab LLM ka poore confidence se galat ya fake info banana (fake library method, fake book author, ya galat number). Ye koi random bug nahi — kyunki LLM "sach" nahi check karta, wo sirf **sabse likely lagne wala next token** predict karta hai. Sirf `"please sach bolna"` likhne se hallucination band nahi hota. Production mein iska asli solution hai: **1) Real facts context mein do (RAG)**, **2) Model ko `"I don't know"` bolne ka clear escape route do**, aur **3) Output ko code (Pydantic/tests) se verify karo**.
 
-The model fills the statistically most plausible next tokens. For unknown topics, "plausible" and "true" are different things — that gap is a hallucination.
+---
 
-## 8. How is it different?
+## Mini Practice Challenge
 
-| | Lying | Hallucination |
-|---|---|---|
-| Intent | Deliberate | None — model has no intent |
-| Cause | Choice | Statistical generation |
-| Fix | Trust | Grounding, RAG, validation |
+Take any LLM and ask: *"Give me the exact Python signature of `langgraph.magic.AutoRouter` and a citation from a 2027 paper explaining it."*
+Observe how confidently it invents or guesses unless constrained — then rewrite the prompt with strict grounding rules (`"If you cannot verify this from provided context, state that you cannot verify it"`).
 
-## 9. Common Misunderstandings
+---
 
-- ❌ "Bigger models never hallucinate." They reduce it, not eliminate it.
-- ❌ "It hallucinates randomly." Risk is highest exactly where it lacks knowledge.
-- ❌ "I'll just ask it to 'only tell the truth'." Instructions reduce but cannot remove hallucination — you need real facts in the context (RAG).
+## Interview Corner
 
-## 10. Connection to Previous
+**Q1: What is the difference between lying and hallucinating in an LLM?**
+> Lying implies intent to deceive while knowing the truth. An LLM has no intent or belief — hallucination is purely statistical generation producing plausible-looking fiction when factual grounding is missing.
 
-Previous file: how the model generates (prediction, temperature). Hallucination is the direct side effect of prediction — now you see the model's honest limits.
+**Q2: A user complains your chatbot invents refund policies. What 3 fixes do you apply first?**
+> 1. Ground answers with **RAG** pulling live policy documents. 2. Add an explicit **escape hatch** in the system prompt (`"If not in context, say I don't know"`). 3. Enforce **citations** and run **faithfulness evals** to measure whether responses stick to retrieved context.
 
-## 11. Connection to Next
+---
 
-Since hallucination comes from *asking a blind model*, the first tool to control it is a well-designed **prompt** — the next folder.
-
-## 12. One-Minute Explanation
-
-"Hallucination is when an LLM confidently invents information. It happens because the model predicts plausible text, not verified facts, and its knowledge is frozen at training time. We reduce it with grounding — like RAG, which injects real retrieved documents into the prompt — and by validating outputs. But we can never fully remove it, so production systems must always assume the model can be wrong."
-
-## Hinglish Explanation
-
-Hallucination matlab LLM confident hokar galat ya banawati baat bolna. Ye bug nahi hai — model ka kaam hi "likely text predict karna" hai, "verified truth" nahi. Isliye jab usko answer nahi pata, wo sensible-sounding guess bana deta hai. Iska main ilaaj hai RAG — real documents context mein dena — aur output validate karna.
+[← Previous: Training, Inference & Sampling](./04-training-inference-temperature.md) | [Next: Prompt Anatomy →](../02-prompt-engineering/01-prompt-basics-instructions-context-constraints.md)

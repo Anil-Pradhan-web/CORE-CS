@@ -1,104 +1,75 @@
-# Memory, Planning, Limitations & the Agentic Mental Model
+[← Previous: The Agent Loop & ReAct](./02-agent-loop-and-react.md) | [Next: Module 07 Cheat Sheet →](./04-agentic-ai-mental-model.md)
 
-## 1. What is it?
+# Agent Memory, Planning & Production Limitations
 
-- **Memory**: what the agent retains across steps (short-term = the current task's state; long-term = stored across sessions, often in a vector store).
-- **Planning**: the agent decomposing a goal into steps — either up-front (plan first, then execute) or step-by-step inside the loop.
-- **Agent limitations**: the honest failure list — and the folder's mental model.
+## TL;DR
 
-## 2. Why does it exist?
+Agents need **Short-Term Memory** (current task `messages`/state, trimmed or summarized before overflowing context) and **Long-Term Memory** (cross-session **Semantic** facts, **Episodic** past runs, and **Procedural** rules stored in a DB/Vector Store). For complex jobs, agents combine **Planning** (upfront to-do list or reactive step-by-step) with strict guardrails against compounding errors.
 
-Without memory the agent repeats work and forgets findings. Without planning it wanders. And without understanding limitations, teams ship unreliable agents to production.
+> **Analogy:** **Short-term memory** is the sticky-note pad on your desk for today's task; **Long-term memory** is the filing cabinet holding customer preferences and lessons learned from last month's tasks.
 
-## 3. Simple Mental Model
+---
 
-```
-Short-term memory = notepad on the desk (current task)
-Long-term memory  = filing cabinet (past sessions, searchable)
-Planning          = making a to-do list (and updating it)
-```
+## Short-Term vs Long-Term Agent Memory
 
-## 4. How Memory Works
-
-```
-SHORT-TERM (within one task):
-messages list = [goal, step1 result, step2 result, ...]
-grows every loop -> eventually hits context limit
-fix: summarize old steps, keep recent ones
-
-LONG-TERM (across sessions):
-facts/preferences stored as embeddings in a vector store
-retrieved into context when relevant
-(exactly the semantic-search machinery from earlier!)
-```
-
-### Memory vs Context (classic confusion!)
-
-| | Memory | Context |
-|---|---|---|
-| Scope | Across steps AND sessions | One request |
-| Managed by | Your app (DB, vector store) | The API call |
-| Size | Unlimited (stored) | Hard token limit |
-
-## 5. Planning Styles
-
-| Style | How | Risk |
-|---|---|---|
-| Plan-then-execute | Make full plan first, then run steps | Plan breaks when reality differs |
-| Reactive (ReAct) | Plan one step at a time in the loop | Can wander without a goal-check |
-| Hybrid | Rough plan + re-plan as needed | More complex |
-
-## 6. ASCII: Agent with memory + plan
-
-```
-              +-------------------+
-   Goal ----->|      AGENT        |
-              |  plan (to-do list)|
-              |  short-term memory|----> grows each step
-              |  LLM + tools      |
-              +--------+----------+
-                       |
-                 long-term memory
-              (vector store, sessions)
-```
-
-## 7. Agent Limitations (memorize this list)
-
-| Limitation | Meaning | Mitigation |
-|---|---|---|
-| Compounding errors | One wrong step derails the rest | Validation, checkpoints |
-| Loops / wandering | Repeats or drifts off-goal | Max steps, goal checks |
-| Cost & latency | Many LLM calls per task | Small models per step, caching |
-| Unreliable tool use | Wrong tool / bad args | Schemas + validation |
-| Over-autonomy | Does things user didn't want | Human-in-the-loop for risky actions |
-| Debugging difficulty | Non-deterministic paths | Logging every step (observability) |
-
-## 8. How is it different?
-
-| | Chatbot | Workflow | Agent |
+| Memory Type | Scope | What It Stores | How It's Implemented |
 |---|---|---|---|
-| Steps | Single turn | Fixed, you coded them | Dynamic, model decides |
-| Predictability | High | High | Lower |
-| Good for | Q&A | Known pipelines | Open-ended tasks |
+| **Short-Term (Working)** | Single run / thread | Messages, tool results, scratchpad | `messages[]` / LangGraph `State` + sliding window or rolling summary |
+| **Semantic (Long-Term)** | Across sessions | User facts & preferences (*"Prefers concise bullet points, Python 3.12"*) | Postgres / Vector DB retrieved by `user_id` |
+| **Episodic (Long-Term)** | Across sessions | Past interactions / solved cases (*"Last time `db_timeout` happened, restarting pool fixed it"*) | Indexed past traces / few-shot examples |
+| **Procedural (Long-Term)** | System-wide | Evolving rules / prompts (*"Never email external domains without approval"*) | Updated system prompt / rule config |
 
-## 9. Common Misunderstandings
+### Context Compression Pattern (Preventing Short-Term Overflow)
 
-- ❌ "Agents will figure it out." Only within their tools, memory, and limits.
-- ❌ "Long-term memory is automatic." You build and manage the store.
-- ❌ "One agent for everything." Complex jobs may need orchestration — next folder.
+```python
+def manage_working_memory(messages: list[dict], summarizer, max_msgs: int = 12) -> list[dict]:
+    if len(messages) <= max_msgs:
+        return messages
+    system = messages[0]
+    older = messages[1:-6]
+    recent = messages[-6:]  # keep latest turns verbatim (preserving tool pairs!)
+    summary_text = summarizer(older)
+    return [system, {"role": "system", "content": f"Summary of earlier steps:\n{summary_text}"}, *recent]
+```
 
-## 10. Connection to Previous
+---
 
-Previous: the loop. This file: what feeds the loop (memory), how it stays on track (planning), and why production agents are hard.
+## Planning Patterns Compared
 
-## 11. Connection to Next
+```mermaid
+flowchart LR
+    P1["Plan-and-Execute\nMake full plan upfront -> run steps"] --> R1["Risk: Plan breaks when\nStep 2 finds unexpected data"]
+    P2["ReAct (Reactive)\nDecide 1 step at a time"] --> R2["Risk: Can wander or lose\nbig-picture focus"]
+    P3["Plan + Re-plan (Hybrid)\nDraft checklist -> update after observations"] --> R3["Best for complex research/coding,\nhigher token overhead"]
+```
 
-A single agent works for contained tasks. When logic gets complex — fixed steps, approvals, parallel branches — you need **orchestration** around the agent.
+---
 
-## 12. One-Minute Explanation
+## The 6 Brutal Limitations of Agents (Know These for Interviews)
 
-"Agent memory is short-term — the task's message history, summarized when it grows too long — and long-term — facts stored in a vector store across sessions, retrieved semantically when needed. Planning can be plan-first or step-by-step (ReAct); hybrids re-plan as reality diverges. The key limitations: compounding errors, wandering loops, multiplying cost, unreliable tool use, and hard debugging — so real agents need max-step limits, validation, human-in-the-loop for risky actions, and step-level logging."
+1. **Compounding Errors:** If Step 1 is 90% reliable across 10 sequential steps, overall success drops ($0.9^{10} \approx 35\%$)!
+2. **Looping / Wandering:** Agent calls the same broken search query 5 times in a row unless stopped or nudged.
+3. **Cost & Latency Multiplication:** A 10-step agent re-sends growing history 10 times — easily costing 10x–30x a single RAG call.
+4. **Tool Misuse:** Passing invalid formats or calling a write tool twice without idempotency.
+5. **Over-Autonomy Risk:** Deleting data or sending wrong emails if destructive actions lack Human-in-the-Loop approval.
+6. **Hard Debugging:** Non-deterministic trajectories mean you need full trace logging (Module 14) to reproduce bugs.
 
-## Hinglish Explanation
+---
 
-Memory do type ki hoti hai: short-term (current task ka notepad — messages list) aur long-term (vector store mein saved purani baatein, jo semantic search se wapas milti hain). Planning matlab agent apna to-do list banata hai — pehle poora plan ya ek-ek step karke (ReAct). Limitations yaad rakho: galtiyan jama hoti hain, loops mein phas sakta hai, cost multiply hoti hai, aur risky actions ke liye human approval chahiye.
+## Hinglish Summary
+
+Agent mein **Short-term memory** matlab current task ka `messages` scratchpad (jisko overflow se bachane ke liye summarize/trim karna padta hai), aur **Long-term memory** matlab sessions ke across saved knowledge: **Semantic** (user ki preferences/facts), **Episodic** (purane solved experiences), aur **Procedural** (system rules). Planning ke 2 tareeke hain: pehle poora to-do list banana (*Plan-and-Execute*) ya ek-ek step sochna (*ReAct*). Production mein sabse badi dikkat **Compounding Errors** hoti hai ($0.9^{10} \approx 35\%$), isliye validation, `max_steps`, aur risky actions par human approval lagana zaroori hai.
+
+---
+
+## Interview Corner
+
+**Q1: Explain the "compounding error" math problem in multi-step autonomous agents.**
+> If each autonomous step has 90% accuracy and your agent requires 10 consecutive unverified steps, end-to-end reliability drops to $0.9^{10} \approx 35\%$. That's why production systems validate intermediate outputs, limit unnecessary autonomous steps, and use deterministic workflows wherever steps are known.
+
+**Q2: Differentiate Semantic Memory vs Episodic Memory in an AI agent.**
+> **Semantic memory** stores general facts/preferences about a user or domain (*"User works in fintech, prefers Python"*). **Episodic memory** stores specific past execution experiences (*"Last week when deployment failed with error X, approach Y resolved it"*).
+
+---
+
+[← Previous: The Agent Loop & ReAct](./02-agent-loop-and-react.md) | [Next: Module 07 Cheat Sheet →](./04-agentic-ai-mental-model.md)

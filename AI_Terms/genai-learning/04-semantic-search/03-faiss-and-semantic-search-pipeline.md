@@ -1,87 +1,110 @@
-# FAISS Concept & the Semantic Search Pipeline
+[← Previous: Similarity & Vector Search](./02-similarity-cosine-vector-search.md) | [Next: Module 04 Cheat Sheet →](./04-semantic-search-mental-model.md)
 
-## 1. What is it?
+# FAISS & the Semantic Search Pipeline
 
-- **FAISS** (Facebook AI Similarity Search): an open-source library that stores vectors in an optimized **index** and answers "nearest neighbors of this vector?" extremely fast.
-- **Semantic search pipeline**: the end-to-end flow — index your documents once, then search by meaning at query time.
+## TL;DR
 
-## 2. Why does it exist?
+**FAISS** (Facebook AI Similarity Search) is a super-fast C++/Python **library** (not a full database) for indexing and searching dense vectors in memory. A semantic search pipeline runs in two phases: **Offline Indexing** (`docs → embed → store vector + text/metadata`) and **Online Querying** (`query → embed → FAISS top-k IDs → fetch original text`).
 
-Brute-force cosine comparison of millions of vectors is too slow for real users. FAISS uses clustering and compression so search checks only a small fraction of vectors — milliseconds instead of seconds.
+> **Analogy:** **FAISS** is an ultra-fast library card catalog that only tells you *shelf IDs #42 and #109* — **your app** must store the actual books (text + metadata) mapped to IDs 42 and 109!
 
-## 3. Simple Mental Model
+---
 
-FAISS is like a library's catalog system: instead of walking every shelf, you use the index to go straight to the right section. Approximate = it might rarely skip a near-perfect match, in exchange for huge speed.
+## Two-Phase Pipeline
 
-## 4. How the Pipeline Works
+```mermaid
+flowchart TD
+    subgraph Offline["Phase 1: Offline Indexing"]
+        D["Documents"] --> C["Split into Chunks"]
+        C --> E["Embedding Model"]
+        E --> F["FAISS Index\n(Stores Vectors -> Integer IDs)"]
+        C --> M["Doc Store / SQLite / JSON\n(Maps ID -> Text + Metadata)"]
+    end
 
-**One-time (indexing):**
-```
-Documents -> split into pieces -> embed each piece -> store vector + text
-```
-
-**Every query:**
-```
-Query -> embed -> search index -> top-k pieces (with their text) -> results
-```
-
-## 5. ASCII: Full pipeline
-
-```
-INDEXING (once)
-Documents
-   |
-   v
-Split into chunks
-   |
-   v
-Embedding model
-   |
-   v
-+--------------------+
-| Vector Index       |
-| (FAISS)  +---------+---------+
-| vectors  | original text stored |
-+----------+---------------------+
-
-QUERY TIME (per search)
-User query -> embedding -> FAISS search -> top-k chunks + text -> results
+    subgraph Online["Phase 2: Query Time"]
+        Q["User Query"] --> QE["Same Embedding Model"]
+        QE --> S["FAISS index.search(q, k=3)"]
+        S --> IDS["Returns IDs + Scores"]
+        IDS --> LOOK["Lookup Text + Metadata"]
+        LOOK --> RES["Ranked Text Chunks"]
+    end
 ```
 
-## 6. Important Terms
+---
 
-- **Index**: the optimized data structure holding vectors for fast search.
-- **Flat vs ANN index**: Flat = exact, brute force, fine for small data. ANN (IVF, HNSW) = approximate, fast, for scale.
-- **Metadata**: extra info stored with each vector (source file, section, date) for filtering.
-- **Re-ranking**: a second, finer scoring pass on the top-k to improve order (concept for later).
+## Real Python Example: FAISS Cosine Search + Doc Mapping
 
-## 7. What happens internally?
+FAISS computes L2 or Inner Product (`IndexFlatIP`). To get **exact Cosine Similarity**, normalize vectors (`faiss.normalize_L2`) before adding and searching:
 
-FAISS clusters similar vectors together; a query first finds the most promising clusters, then compares only vectors inside them. This is why it's "approximate".
+```python
+import faiss
+import numpy as np
 
-## 8. How is it different?
+# Suppose our embedding model returned 4-d vectors (real models use 384/1536-d)
+docs = [
+    {"id": 0, "text": "Reset password from Account > Security.", "source": "auth.md"},
+    {"id": 1, "text": "Refunds process within 5-7 business days.", "source": "billing.md"},
+    {"id": 2, "text": "Enable 2FA using an authenticator app.", "source": "auth.md"},
+]
 
-| | FAISS | Vector database (Pinecone, Qdrant, Chroma, pgvector) |
+doc_vectors = np.array([
+    [0.9, 0.1, 0.0, 0.2],
+    [0.0, 0.2, 0.95, 0.1],
+    [0.85, 0.15, 0.05, 0.3],
+], dtype="float32")
+
+faiss.normalize_L2(doc_vectors)  # L2-normalize so Inner Product == Cosine Similarity
+
+index = faiss.IndexFlatIP(doc_vectors.shape[1])  # For >100K docs, use IndexHNSWFlat
+index.add(doc_vectors)
+
+# Query vector
+query_vec = np.array([[0.88, 0.12, 0.02, 0.25]], dtype="float32")
+faiss.normalize_L2(query_vec)
+
+scores, indices = index.search(query_vec, k=2)
+
+for rank, (idx, score) in enumerate(zip(indices[0], scores[0]), start=1):
+    doc = docs[idx]
+    print(f"#{rank} score={score:.3f} [{doc['source']}]: {doc['text']}")
+```
+
+---
+
+## FAISS (Library) vs Vector Database (Service)
+
+| Feature | FAISS | Vector DB (Qdrant, Chroma, Pinecone, pgvector) |
 |---|---|---|
-| What | A library (in-process) | A full database service |
-| Persistence/scaling | You build it | Built-in |
-| Filtering/metadata | Basic | Rich |
-| Good for | Learning, local, prototypes | Production apps |
+| **What is it?** | In-process library (in-memory index) | Full database engine / managed service |
+| **Stores raw text & metadata?** | **No** — vectors + integer IDs only | **Yes** — vectors + text + rich metadata |
+| **Metadata filtering** (`WHERE year >= 2025`) | Manual / painful | Native pre/post filtering |
+| **CRUD updates, persistence, clustering** | Save/load index file manually | Live upserts, deletes, replicas, backups |
+| **Best for** | Prototypes, local scripts, ML benchmarks | Production multi-user RAG apps |
 
-## 9. Common Misunderstandings
+---
 
-- ❌ "FAISS stores my documents." It stores vectors; YOU store the original text and map results back.
-- ❌ "Semantic search replaces databases." They coexist — vector search finds meaning, SQL filters facts.
-- ❌ "Approximate = unreliable." It's a deliberate, industry-standard trade-off.
+## Common Pitfalls
 
-## 10. Connection to Previous
+- **Thinking FAISS stores your text:** FAISS throws away raw strings; you must maintain `vector_id -> chunk_text + metadata` separately (or use a Vector DB).
+- **Forgetting L2 normalization with `IndexFlatIP`:** Without `faiss.normalize_L2`, Inner Product becomes Dot Product instead of Cosine Similarity, biasing longer/unnormalized vectors.
+- **Deleting docs from a flat index:** Removing or updating single documents cleanly is awkward in raw FAISS compared to a vector database with document IDs.
 
-Previous: similarity math. FAISS is the industrial engine that applies it at scale, and the pipeline is how the pieces connect.
+---
 
-## 11. Connection to Next
+## Hinglish Summary
 
-This pipeline finds relevant text — but nobody has *answered* the user yet. Combining retrieval + LLM generation is exactly **RAG** — the next folder.
+**FAISS** ek high-speed vector search **library** hai, poora database nahi — ye sirf vectors aur unke integer IDs store karta hai, asli text aur metadata tumhe alag map mein rakhna padta hai. Cosine similarity paane ke liye `IndexFlatIP` par `normalize_L2` zaroor lagao. Local prototypes ke liye FAISS mast hai, par production mein jahan live updates, deletes, aur metadata filtering (`user_id == X`) chahiye, wahan **Qdrant, pgvector, Chroma, ya Pinecone** jaise Vector DB use karo.
 
-## 12. One-Minute Explanation
+---
 
-"FAISS is a vector search library: I embed my document chunks once and store their vectors in an index; at query time the query is embedded and FAISS returns the nearest vectors in milliseconds using approximate nearest-neighbor techniques. The pipeline is: index documents → embed → search → return top-k text chunks. FAISS is a library, while full vector databases add persistence, scaling, and metadata filtering for production."
+## Interview Corner
+
+**Q1: Why choose a Vector DB like Qdrant or pgvector over raw FAISS in production?**
+> FAISS lacks native CRUD deletes/updates, rich metadata filtering (`tenant_id`, `date`), concurrent writes, persistence/replication, and multi-node scaling — all of which Vector DBs handle out of the box.
+
+**Q2: How do you implement Cosine Similarity in FAISS?**
+> L2-normalize all document and query vectors (`faiss.normalize_L2`) and store them in an Inner Product index (`IndexFlatIP` or `IndexHNSWFlat`), because dot product of unit vectors equals cosine similarity.
+
+---
+
+[← Previous: Similarity & Vector Search](./02-similarity-cosine-vector-search.md) | [Next: Module 04 Cheat Sheet →](./04-semantic-search-mental-model.md)

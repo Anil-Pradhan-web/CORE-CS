@@ -1,77 +1,101 @@
-# Tokens and Context Window
+[← Previous: What is an LLM?](./02-what-is-an-llm.md) | [Next: Training, Inference & Sampling →](./04-training-inference-temperature.md)
 
-## 1. What is it?
+# Tokens & Context Window
 
-- **Token**: the small piece of text an LLM actually reads and writes. A token is roughly a word, part of a word, or punctuation. "unbelievable" might be 3 tokens: "un" + "believ" + "able".
-- **Context Window**: the maximum number of tokens the model can process in ONE request (input + output together). Like the model's short-term memory.
+## TL;DR
 
-## 2. Why does it exist?
+LLMs do not read words — they read **tokens** (sub-word pieces converted into integer IDs). The **Context Window** is the hard cap on total tokens (`input + output`) a model can see in a single request. Everything — system prompt, chat history, retrieved RAG chunks, tool schemas, and the model's reply — shares that same budget.
 
-Models process numbers, not words. Text is split into tokens and mapped to numbers. And because the model computes attention across all tokens at once, there must be a hard limit — that limit is the context window (e.g., 8K, 128K, 1M tokens depending on the model).
+> **Analogy:** **Tokens** are Lego bricks; the **Tokenizer** breaks English/code into bricks; the **Context Window** is the table size. Anything overflowing the table falls off — the model cannot see it at all.
 
-## 3. Simple Mental Model
+---
 
-Tokens = Lego bricks of text. Context window = the size of the table you can lay bricks on. Anything that doesn't fit on the table gets ignored — the model literally cannot see it.
+## How Tokenization Works
 
-## 4. How it Works
+Sub-word tokenizers (like **BPE — Byte Pair Encoding**) keep common words as 1 token and split rare/long words or code symbols into smaller chunks:
 
+- `"hello"` → `1` token
+- `"unbelievable"` → `3` tokens (`"un"`, `"believ"`, `"able"`)
+- **Rule of thumb (English):** `1 token ≈ 4 characters ≈ 0.75 words` (`100 tokens ≈ 75 words`).
+- **Trap for Indian/non-English languages & JSON:** Hindi/Devanagari or dense JSON punctuation can consume **2x–4x more tokens** per word than plain English!
+
+### Real Python Example: Counting Tokens Before Calling an API
+
+Never guess token size with `len(text.split())` in production — use the tokenizer (`tiktoken` for OpenAI-style models, or the provider's `count_tokens` endpoint):
+
+```python
+import tiktoken
+
+enc = tiktoken.get_encoding("cl100k_base")
+
+texts = [
+    "Hello world",
+    "unbelievable tokenization",
+    "नमस्ते दुनिया",  # Non-ASCII uses significantly more tokens
+]
+
+for text in texts:
+    token_ids = enc.encode(text)
+    decoded_pieces = [enc.decode([tid]) for tid in token_ids]
+    print(f"{text!r} -> {len(token_ids)} tokens: {decoded_pieces}")
 ```
-"Artificial Intelligence is fun"
-        |
-        v  Tokenizer
-["Art", "ificial", " Intelligence", " is", " fun"]   (5 tokens)
-        |
-        v
-[123, 4562, 8765, 374, 2291]   (numbers fed to the model)
+
+---
+
+## Context Window Layout & Cost Impact
+
+Every single API call pays for (and fits inside) the combined context:
+
+```mermaid
+flowchart LR
+    subgraph Window["Context Window (e.g., 128K tokens max)"]
+        direction LR
+        S["System Prompt\n+ Tool Schemas"] --> H["Chat History\n(Trimmed/Summarized)"]
+        H --> R["Retrieved Docs\n(RAG Chunks)"]
+        R --> U["Current User Query"]
+        U --> O["Generated Output\n(max_tokens)"]
+    end
 ```
 
-Rules of thumb:
-- ~1 token ≈ 4 characters in English ≈ 0.75 words.
-- Context = system prompt + conversation history + your data + the answer. ALL of it shares the same window.
+### Important Context Limits You Hit in Production
 
-## 5. ASCII Architecture
+1. **Context Overflow (`400 Bad Request`):** If `input_tokens + max_tokens > model_context_limit`, the API throws an error (or silently truncates old messages if your code forgets to trim).
+2. **"Lost in the Middle" Effect:** Models recall instructions/facts at the **start** and **end** of a massive prompt far better than details buried in the middle of a 100K-token dump.
+3. **Quadratic Cost/Latency Scaling (and KV Cache):** Larger context means higher latency, higher API bills (output tokens typically cost 3x–5x more than input tokens), and more noise for attention to wade through.
 
-```
-+-------------------- CONTEXT WINDOW (e.g. 8,192 tokens) --------+
-|  System prompt | Chat history | Retrieved documents | Question |  <- New answer |
-+----------------------------------------------------------------+
-        ^ older stuff may need trimming as conversation grows ^^^
-```
+---
 
-## 6. Important Terms
+## Token vs Embedding (Top Fresher Confusion)
 
-- **Tokenizer**: the component that splits text into tokens.
-- **Context overflow**: when input exceeds the window → request fails, or old content gets truncated.
-- **"Lost in the middle"**: models recall the start and end of long context better than the middle.
+| Concept | What Is It? | Produced By | Used For |
+|---|---|---|---|
+| **Token** | A piece of text mapped to an integer ID (e.g., `15496`) | **Tokenizer** (deterministic split) | Feeding text into/out of an LLM & billing |
+| **Embedding** | A dense float vector representing *semantic meaning* (e.g., 1536 numbers) | **Embedding model** (neural network) | Semantic search, similarity, RAG retrieval |
 
-## 7. What happens internally?
+---
 
-Tokens → token IDs → vectors → attention compares every token with every other token (this is why cost/limit scales with token count).
+## Production Token Budgeting Tips
 
-## 8. How is it different?
+- **Always set `max_tokens`** on API calls so runaway generation cannot exhaust your budget or stall a worker.
+- **Trim or summarize chat history** instead of sending all 100 previous turns on every turn.
+- **Place critical instructions at the top (System) or very end**, and keep retrieved RAG chunks focused (`top_k` = 3–8) rather than stuffing 50 pages into a giant window.
 
-| | Token | Embedding |
-|---|---|---|
-| What | A chunk of text | A vector of numbers |
-| Role | Unit of input/output | Unit of MEANING (used for search) |
-| Where | Tokenizer | Embedding model |
+---
 
-(Big interview confusion — embeddings come in detail in the semantic search folder.)
+## Hinglish Summary
 
-## 9. Common Misunderstandings
+LLM words nahi balki **tokens** padhta hai (chhote sub-word pieces — roughly 1 token ≈ 0.75 English words, par Hindi/JSON mein zyada tokens lagte hain). **Context window** ek API call ki maximum memory limit hai jisme **system prompt + chat history + RAG chunks + user question + output** sab milakar fit hona chahiye. Agar context bahut lamba bhej doge toh cost badhegi, latency badhegi, aur **"Lost in the Middle"** problem ki wajah se model beech ka data miss kar sakta hai.
 
-- ❌ "Context is unlimited chat memory." It resets every request; long chats must be truncated or summarized.
-- ❌ "1 word = 1 token." Often wrong — that's why costs surprise people.
-- ❌ "Bigger context = the model reads everything carefully." Long context can degrade quality.
+---
 
-## 10. Connection to Previous
+## Interview Corner
 
-Previous: the LLM generates token by token. Now you know what a token IS and the window that limits everything you can send.
+**Q1: If a model has a 128K or 1M context window, why do we still need RAG instead of pasting entire PDFs?**
+> First, **cost & latency**: paying for 200K input tokens on every user question is expensive and slow. Second, **accuracy**: "Lost in the Middle" degrades recall when irrelevant noise crowds the context. Third, **scale**: company knowledge bases often have millions of tokens.
 
-## 11. Connection to Next
+**Q2: What is the difference between a token and an embedding?**
+> A **token** is a discrete text chunk (input/output unit created by a tokenizer); an **embedding** is a high-dimensional numeric vector capturing semantic meaning, created by an embedding model for similarity search.
 
-There are two big "training stages" behind a model like this — pre-training, fine-tuning — and the moment you actually use it is called inference.
+---
 
-## 12. One-Minute Explanation
-
-"LLMs don't read words — they read tokens, small chunks of text mapped to numbers. The context window is the max tokens the model can see in one request; system prompt, history, documents, and the answer all share it. When context overflows, content must be trimmed. This limit is exactly why we later need chunking and retrieval in RAG."
+[← Previous: What is an LLM?](./02-what-is-an-llm.md) | [Next: Training, Inference & Sampling →](./04-training-inference-temperature.md)
